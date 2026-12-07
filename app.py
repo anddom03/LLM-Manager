@@ -27,6 +27,7 @@ from loaders import all_loaders, get_loader
 from loaders.base import next_free_port, make_service_key, _scripts_dir
 from loaders.hardware import host_profile
 import platform_compat as pc
+import basalt_tools
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
 CORS(app)
@@ -4242,6 +4243,8 @@ def get_logs(service_key):
 
     try:
         if log_file and os.path.exists(log_file):
+            if pc.IS_WINDOWS:  # no tail
+                return jsonify({'success': True, 'logs': pc.tail_lines(log_file, lines)})
             result = subprocess.run(
                 ['tail', '-n', str(lines), log_file],
                 capture_output=True,
@@ -8792,6 +8795,9 @@ def media_logs():
         log_file = Path.home() / 'logs' / f'{engine}.log'
         lines = request.args.get('lines', 300, type=int)
         try:
+            if pc.IS_WINDOWS:  # no tail
+                return jsonify({'success': True, 'logs': pc.tail_lines(log_file, lines)
+                                if log_file.exists() else ''})
             r = subprocess.run(['tail', '-n', str(lines), str(log_file)],
                                capture_output=True, text=True, timeout=10)
             return jsonify({'success': True, 'logs': r.stdout})
@@ -8860,6 +8866,20 @@ def _desktop_session_env():
         if score > best_score:
             best, best_score = found, score
     return best
+
+
+def _basalt_catalog_entry(pack_name):
+    """(catalog slug, entry) of the Basalt catalog model stored as pack_name."""
+    for ms, cfg in installer.MEDIA_MODELS.get('basalt', {}).items():
+        if cfg.get('files') and Path(cfg['files'][-1][2]).name == pack_name:
+            return ms, cfg
+    return None, None
+
+
+def _basalt_alias(pack_name):
+    """Model id the server reports: the catalog family (Qwen4-35B-A3B), else the file stem."""
+    _ms, cfg = _basalt_catalog_entry(pack_name)
+    return (cfg or {}).get('family') or Path(pack_name).stem
 
 
 def _media_backend_cmd(slug, d, port, model=None):
@@ -8948,23 +8968,22 @@ def _media_backend_cmd(slug, d, port, model=None):
         if not exe.exists():
             exe = d / exe_name
         cfg = d / 'basalt_config.json'
-        conf = {'version': 2, 'models': [{'model': pack}], 'server': {'port': port}}
-        if pc.IS_WINDOWS and cfg.exists():
-            # Keep the user's tuning in basalt_config.json (kv, max-context,
-            # RAM/VRAM reserves, spec...): only the model and port are ours.
-            try:
-                old = json.loads(cfg.read_text(encoding='utf-8-sig'))
-                m = dict((old.get('models') or [{}])[0])
-                if m.get('model') != pack:
-                    m.pop('alias', None)  # named after the previous model
-                m['model'] = pack
-                srv = dict(old.get('server') or {})
-                srv['port'] = port
-                conf = {**old, 'models': [m], 'server': srv}
-            except (ValueError, OSError, AttributeError, TypeError):
-                pass
+        # Per-model options from the card (basalt_models.json). None saved:
+        # the entry is just the model, as before.
+        pack_name = Path(pack).name if pack else ''
+        if pc.IS_WINDOWS and pack_name:
+            basalt_tools.import_from_config(d, pack_name)  # a copied config's tuning
+        entry = {'model': pack, **(basalt_tools.load_options(d, pack_name) if pack_name else {})}
+        if pc.IS_WINDOWS:
+            # Stable model id for OpenCode (the API also takes the file name).
+            entry['alias'] = _basalt_alias(pack_name)
+        conf = {'version': 2, 'models': [entry], 'server': {'port': port}}
         cfg.write_text(json.dumps(conf, indent=2))
-        return ([str(exe), 'serve', '--config', str(cfg)], str(d), {})
+        cmd = [str(exe), 'serve', '--config', str(cfg)]
+        venv_py = d / '.venv' / 'Scripts' / 'python.exe'
+        if pc.IS_WINDOWS and venv_py.exists():
+            cmd += ['--python', str(venv_py)]  # else the Microsoft Store python3 stub
+        return (cmd, str(d), {})
     return None
 
 
@@ -9040,6 +9059,10 @@ def media_backend_start():
         if not model or not Path(model).exists():
             return jsonify({'success': False,
                             'message': 'Selected model not found on disk'}), 400
+    if slug == 'basalt' and pc.IS_WINDOWS and not (d / '.venv' / 'Scripts' / 'python.exe').exists():
+        return jsonify({'success': False, 'message':
+                        "Basalt's Python server packages are missing — click Update on the "
+                        'Basalt installer card (it creates the venv), then Start again'}), 400
     built = _media_backend_cmd(slug, d, port, model)
     if not built or built[0] is None:
         return jsonify({'success': False, 'message': f'{spec["name"]} launch command not found'}), 400
@@ -9064,10 +9087,85 @@ def media_backend_start():
         return jsonify({'success': False, 'message': f'Failed to launch {spec["name"]}: {e}'}), 500
     installer.LAUNCHED_MEDIA_PIDS[slug] = proc.pid
     installer.MEDIA_RUN_SINCE[slug] = time.time()
+    msg = f'{spec["name"]} starting on GPU {gpu} (pid {proc.pid}) — give it a few seconds'
+    if slug == 'basalt' and pc.IS_WINDOWS and model:
+        pack_name = Path(model).name
+        _ms, cat = _basalt_catalog_entry(pack_name)
+        try:
+            msg += '. ' + basalt_tools.register_opencode(
+                _basalt_alias(pack_name), (cat or {}).get('name') or pack_name, port,
+                basalt_tools.load_options(d, pack_name))
+        except Exception as e:  # never fail a start over the OpenCode file
+            msg += f'. OpenCode: not updated ({e})'
     return jsonify({'success': True, 'pid': proc.pid, 'gpu': gpu,
                     'url': f"http://127.0.0.1:{port}/" if port else None,
-                    'message': f'{spec["name"]} starting on GPU {gpu} (pid {proc.pid}) — '
-                               'give it a few seconds'})
+                    'message': msg})
+
+
+def _basalt_pack(model_slug):
+    """(basalt dir, pack file name) for a downloaded catalog model, or an error string."""
+    det = installer.detect_media_backend('basalt')
+    if not det['installed']:
+        return None, None, 'Basalt is not installed'
+    pack = installer.media_model_launch_path('basalt', model_slug or '')
+    if not pack:
+        return None, None, f'unknown Basalt model: {model_slug}'
+    return det['dir'], Path(pack).name, None
+
+
+@app.route('/api/basalt/options')
+def basalt_options_get():
+    """Saved engine options of one Basalt model + the editable schema."""
+    d, pack_name, err = _basalt_pack(request.args.get('model'))
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, 'model_file': pack_name,
+                    'options': basalt_tools.load_options(d, pack_name),
+                    'schema': basalt_tools.OPTION_SCHEMA})
+
+
+@app.route('/api/basalt/options', methods=['POST'])
+def basalt_options_set():
+    """Body: {model, options}. Used at the next Start and benchmark."""
+    body = request.get_json(silent=True) or {}
+    d, pack_name, err = _basalt_pack(body.get('model'))
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    saved, err = basalt_tools.save_options(d, pack_name, body.get('options') or {})
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, 'options': saved,
+                    'message': 'Saved: used at the next Start and benchmark'})
+
+
+@app.route('/api/basalt/bench', methods=['POST'])
+def basalt_bench_start():
+    """Body: {model, suite: quick|full, gpu}. Runs basalt-bench as a job."""
+    job_id, err = installer.start_basalt_bench_job(request.get_json(silent=True) or {})
+    if err:
+        return jsonify({'success': False, 'message': err}), 409
+    return jsonify({'success': True, 'job': job_id})
+
+
+@app.route('/api/basalt/bench/results')
+def basalt_bench_results():
+    """Saved benchmark runs, newest first (summary + the options used)."""
+    return jsonify({'success': True, 'results': basalt_tools.list_results()})
+
+
+@app.route('/api/basalt/bench/apply', methods=['POST'])
+def basalt_bench_apply():
+    """Body: {id}. Save the options a benchmark run used for its model."""
+    body = request.get_json(silent=True) or {}
+    rec = basalt_tools.get_result(body.get('id') or '')
+    if not rec:
+        return jsonify({'success': False, 'message': 'unknown benchmark run'}), 404
+    det = installer.detect_media_backend('basalt')
+    saved, err = basalt_tools.save_options(det['dir'], rec['model'], rec.get('options') or {})
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, 'options': saved,
+                    'message': f'Options of this run saved for {rec["model"]}'})
 
 
 @app.route('/api/media/backend/stop', methods=['POST'])
@@ -9103,6 +9201,8 @@ def media_backend_logs():
     lines = request.args.get('lines', 300, type=int)
     try:
         if log_file.exists():
+            if pc.IS_WINDOWS:  # no tail
+                return jsonify({'success': True, 'logs': pc.tail_lines(log_file, lines)})
             r = subprocess.run(['tail', '-n', str(lines), str(log_file)],
                                capture_output=True, text=True, timeout=10)
             return jsonify({'success': True, 'logs': r.stdout})
