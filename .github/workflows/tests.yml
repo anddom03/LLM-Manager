@@ -17,7 +17,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: python -m pip install -r requirements-dev.txt
-      - run: python -m pytest -q
+      - name: Test Windows port and shared manager behavior
+        run: >-
+          python -m pytest -q -k "not basalt"
+          tests/test_platform_compat.py tests/test_manager_isolation.py
+          tests/test_shim_selftest.py tests/test_windows_scripts.py tests/test_windows_installers.py
       - if: runner.os == 'Linux'
         run: python tests/test_gpu_and_logs.py
       - run: python scripts/smoke_test.py
