@@ -11,6 +11,7 @@ waitress==3.0.2
 # GGUF header reader — used by the estimate endpoint to read RoPE scaling /
 # context-extension info from LM Studio / llama.cpp GGUF models (no config.json).
 gguf==0.19.0
-# Windows: media-model downloads run `python -m huggingface_hub.cli.hf` with
-# the manager's own Python (Linux uses the system python3.14's copy).
+# Windows: model and media-model downloads run `python -m huggingface_hub.cli.hf`
+# with the manager's own Python (`bash` there is WSL's launcher; Linux uses the
+# scripts and the system python3.14's copy).
 huggingface_hub==2.6.0; sys_platform == "win32"
