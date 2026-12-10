@@ -1,5 +1,7 @@
 'use client';
 
+import '@/lib/token-catcher';
+
 import { useServices, useGPU, useSystemInfo } from '@/hooks/use-dashboard-data';
 import { SystemSidebar } from '@/components/dashboard/system-sidebar';
 import { ServiceDetail } from '@/components/dashboard/service-detail';
@@ -15,13 +17,16 @@ import { ThemeToggle } from '@/components/dashboard/theme-toggle';
 import { UpdaterButton } from '@/components/dashboard/updater-button';
 import { UpdateAllButton } from '@/components/dashboard/update-all-button';
 import { BenchmarkCenterButton } from '@/components/dashboard/benchmark-center';
+import { StackBackupButtons } from '@/components/dashboard/stack-backup-buttons';
+import { AlertsButton } from '@/components/dashboard/alerts-button';
 import { ModelsMenu } from '@/components/dashboard/models-menu';
+import { ChatTab } from '@/components/dashboard/chat-tab';
 import { InstallerSection } from '@/components/dashboard/installer-section';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { Toaster } from '@/components/ui/sonner';
 import { useState, useEffect, useRef } from 'react';
-import { Server, PowerOff, Plus } from 'lucide-react';
+import { Server, MessageSquare, PowerOff, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { getApiUrl } from '@/lib/api-config';
 import { useLang } from '@/lib/i18n';
@@ -77,7 +82,7 @@ export default function DashboardPage() {
   // 'comfy' is deliberately NOT part of the reorderable set — the Media
   // Generation card is pinned to the top of the left column (the installer
   // section always renders it first, without a handle).
-  const CARD_LEFT_DEFAULT = ['backend', 'frontend', 'system', 'media'];
+  const CARD_LEFT_DEFAULT = ['cloud', 'backend', 'frontend', 'system', 'media'];
   const CARD_RIGHT_DEFAULT = ['totals', 'throughput', 'benchmark', 'livebench'];
   const mergeOrder = (saved: string[] | undefined, dflt: string[]) => {
     const s = Array.isArray(saved) ? saved.filter((id) => dflt.includes(id)) : [];
@@ -90,10 +95,22 @@ export default function DashboardPage() {
   useEffect(() => {
     fetch(getApiUrl('/api/card-order'))
       .then((r) => r.json())
-      .then((d) => setCardOrder({
-        left: mergeOrder(d?.order?.left, CARD_LEFT_DEFAULT).filter((id) => id !== 'comfy'),
-        right: mergeOrder(d?.order?.right, CARD_RIGHT_DEFAULT),
-      }))
+      .then((d) => {
+        // 'cloud' joined the left column after orders were already saved:
+        // mergeOrder would append it at the bottom, but it belongs right under
+        // the pinned service/comfy cards. Prepend it ONLY while the saved
+        // order doesn't mention it — once the user moves anything (which
+        // persists the full order including 'cloud'), their position wins.
+        const rawLeft = Array.isArray(d?.order?.left)
+          ? (d.order.left as string[]).filter((id: string) => CARD_LEFT_DEFAULT.includes(id)) : [];
+        const left = rawLeft.length && !rawLeft.includes('cloud')
+          ? ['cloud', ...rawLeft]
+          : mergeOrder(d?.order?.left, CARD_LEFT_DEFAULT);
+        setCardOrder({
+          left: left.filter((id) => id !== 'comfy'),
+          right: mergeOrder(d?.order?.right, CARD_RIGHT_DEFAULT),
+        });
+      })
       .catch(() => {});
   }, []);
   const moveUpCard = (which: 'left' | 'right', id: string) => {
@@ -182,6 +199,21 @@ export default function DashboardPage() {
   // "Unload all" — stop every service (big, small, dual_tp, dual_pp) at once.
   const [stopAllLoading, setStopAllLoading] = useState(false);
   const [showAddService, setShowAddService] = useState(false);
+
+  // Dashboard | Chat tabs: Chat talks to /api/chat inside the dashboard —
+  // no harness, no extra window — so the AppImage is fully self-contained
+  // for chatting. Choice persists (restored after mount: SSR has no
+  // localStorage, reading it in the initializer desyncs hydration).
+  const [tab, setTab] = useState<'dashboard' | 'chat'>('dashboard');
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('dashboard.tab') === 'chat') setTab('chat');
+    } catch {}
+  }, []);
+  const pickTab = (x: 'dashboard' | 'chat') => {
+    setTab(x);
+    try { localStorage.setItem('dashboard.tab', x); } catch {}
+  };
   const handleStopAll = async () => {
     if (!confirm(t('page.unloadAllConfirm'))) {
       return;
@@ -331,20 +363,42 @@ export default function DashboardPage() {
             {/* No per-row nudges: collapsed main already has pl-11 so the
                 title and cards line up clear right of the parked arrow. */}
             <div className="flex flex-wrap items-center gap-2 mb-2">
-              <Server className="h-5 w-5 text-primary" />
-              <h2 className="text-xl font-display font-bold text-foreground">{t('page.modelServices')}</h2>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setShowAddService(true)}
-                className="h-7 gap-1 px-2 text-[11px]"
-              >
-                <Plus className="h-3 w-3" />
-                {t('page.addService')}
-              </Button>
+              <div className="flex items-center gap-0.5 rounded-lg border border-border bg-card p-0.5">
+                <button
+                  onClick={() => pickTab('dashboard')}
+                  className={`h-7 px-2.5 rounded-md text-xs cursor-pointer ${tab === 'dashboard' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
+                >
+                  {t('page.tabDashboard')}
+                </button>
+                <button
+                  onClick={() => pickTab('chat')}
+                  className={`h-7 px-2.5 rounded-md text-xs cursor-pointer ${tab === 'chat' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
+                >
+                  {t('chat.tab')}
+                </button>
+              </div>
+              {tab === 'chat' ? (
+                <MessageSquare className="h-5 w-5 text-primary" />
+              ) : (
+                <Server className="h-5 w-5 text-primary" />
+              )}
+              <h2 className="text-xl font-display font-bold text-foreground">{tab === 'chat' ? t('chat.tabTitle') : t('page.modelServices')}</h2>
+              {tab === 'dashboard' && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setShowAddService(true)}
+                  className="h-7 gap-1 px-2 text-[11px]"
+                >
+                  <Plus className="h-3 w-3" />
+                  {t('page.addService')}
+                </Button>
+              )}
               <div className="ml-auto flex flex-wrap items-center gap-1.5">
                 <BenchmarkCenterButton />
                 <UpdateAllButton />
+                <StackBackupButtons />
+                <AlertsButton />
                 <ThemeToggle />
                 <LanguageToggle />
                 <UpdaterButton />
@@ -365,7 +419,9 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            {servicesLoading ? (
+            {tab === 'chat' ? (
+              <ChatTab services={services || null} />
+            ) : servicesLoading ? (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 <Skeleton className="h-64 rounded-xl" />
                 <Skeleton className="h-64 rounded-xl" />

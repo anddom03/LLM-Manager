@@ -5,15 +5,18 @@ import { CardDescription } from '@/components/ui/card';
 import { CollapsibleCard } from '@/components/dashboard/collapsible-card';
 import { HoverNote } from '@/components/dashboard/hover-note';
 import { ModelMapCard } from '@/components/dashboard/model-map-card';
-import { MediaCurationCard } from '@/components/dashboard/media-curation-card';
+import { MediaCurationCard } from './media-curation-card';
+import { CloudCard } from './cloud-card';
 import { Orderable } from '@/components/dashboard/orderable';
 import { ComfyUIStats } from '@/components/dashboard/comfyui-stats';
 import { BasaltTuning } from '@/components/dashboard/basalt-tuning';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { CustomSelect } from '@/components/ui/custom-select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { toast } from 'sonner';
 import { getApiUrl } from '@/lib/api-config';
+import { openWebUI, isInApp } from '@/lib/open-webui';
 import { pollMs } from '@/hooks/use-dashboard-data';
 import { useLang } from '@/lib/i18n';
 import { Cpu, Bot, Download, RefreshCw, ExternalLink, CheckCircle2, AlertCircle, Trash2, XCircle, Image as ImageIcon, Sparkles, Brain, ChevronDown, Search, Zap, Gauge, Terminal, Boxes, FileText, Copy, Palette, Link2 } from 'lucide-react';
@@ -628,11 +631,11 @@ function InstallerLogsButton({ kind, label, t }: {
 const SHOW_MODEL_TOOLS = false;
 // Installer groups — a loaded card renders directly under its group's picker
 // row, pushing the other rows below it.
-const BACKEND_KEYS = new Set(['vllm', 'paiton', 'radiance', 'lmstudio', 'llamacpp', 'ollama', 'strata', 'comfyui', 'invokeai', 'wangp', 'fugue', 'localai', 'acestep', 'diffrhythm', 'musicgpt', 'sglang', 'tensorrt', 'koboldcpp', 'llamafile', 'basalt']);
+const BACKEND_KEYS = new Set(['vllm', 'paiton', 'radiance', 'lmstudio', 'llamacpp', 'ollama', 'strata', 'comfyui', 'invokeai', 'wangp', 'fugue', 'localai', 'litellm', 'acestep', 'diffrhythm', 'musicgpt', 'sglang', 'tensorrt', 'koboldcpp', 'llamafile', 'basalt']);
 // Media generation backends (backend installer cards + media service engines).
 // Their catalog lives in installer.MEDIA_BACKENDS; the FE renders ONE generic
 // card per open slug, formatted exactly like the ComfyUI card.
-const MEDIA_SLUGS = ['invokeai', 'wangp', 'fugue', 'localai', 'acestep', 'diffrhythm', 'musicgpt', 'sglang', 'tensorrt', 'koboldcpp', 'llamafile', 'basalt'];
+const MEDIA_SLUGS = ['invokeai', 'wangp', 'fugue', 'localai', 'litellm', 'acestep', 'diffrhythm', 'musicgpt', 'sglang', 'tensorrt', 'koboldcpp', 'llamafile', 'basalt'];
 const FRONTEND_KEYS = new Set(['hermes', 'openviking', 'vcc', 'guidellm', 'intel', 'opencode', 'openclaw', 'openhands']);
 const SYSTEM_KEYS = new Set(['hermesProfiles', 'modelmap', 'qwen', 'codex', 'aider']);
 
@@ -645,6 +648,9 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
 }) {
   const { t } = useLang();
   const [status, setStatus] = useState<InstallerStatus | null>(null);
+  // Bumped by install/uninstall/update completions so the Installed badges
+  // flip the moment a job ends instead of waiting for the next poll tick.
+  const [statusTick, setStatusTick] = useState(0);
   const [venv, setVenv] = useState('~/vllm-venv');
   const [channel, setChannel] = useState<'nightly' | 'stable'>('nightly');
   const [comfyDir, setComfyDir] = useState('~/ComfyUI-plain');
@@ -673,7 +679,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
     load();
     const iv = setInterval(load, 60_000);
     return () => { cancelled = true; clearInterval(iv); };
-  }, []);
+  }, [statusTick]);
   const [paitonModel, setPaitonModel] = useState('qwen4-35b');
   const [strataInstalling, setStrataInstalling] = useState(false);
   // Strata update check (the card's Update button): the check result + the
@@ -979,7 +985,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
       active = false;
       clearInterval(id);
     };
-  }, [venv, comfyDir, qwenVenv, vccProfile, ovProfile, pollSeconds]);
+  }, [venv, comfyDir, qwenVenv, vccProfile, ovProfile, pollSeconds, statusTick]);
 
   // Preselect the hermes default profile for VCC + OpenViking on first load
   // (never overrides a profile the user picked).
@@ -1139,7 +1145,9 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
               else if (/-(invokeai|wangp|fugue|localai|acestep|diffrhythm|musicgpt)/.test(logJob)) refreshMedia();
             }
             setLogJob(null);
-            const done = data.status === 'done';
+            setStatusTick((x) => x + 1);   // re-detect immediately: a finished
+            const done = data.status === 'done';  // install/uninstall must flip
+                                                 // the badges without a page reload
             const okKey = logJobType === 'uninstall' ? 'inst.uninstallDone' : logJobType === 'update' ? 'inst.updateDone' : 'inst.installDone';
             const failKey = logJobType === 'uninstall' ? 'inst.uninstallFailed' : logJobType === 'update' ? 'inst.updateFailed' : 'inst.installFailed';
             toast.success(done ? t(okKey) : t(failKey));
@@ -1167,6 +1175,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
           setMediaUpdating(null);
           setMediaDownloading(null);
           setLogJob(null);
+          setStatusTick((x) => x + 1);
         }
       } catch {
         // ignore
@@ -1873,6 +1882,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
       toast.error(t('inst.uninstallFailed', { msg: e?.message || String(e) }));
     } finally {
       setUninstalling(null);
+      setStatusTick((x) => x + 1);
     }
   }, [t]);
 
@@ -2084,12 +2094,25 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
   // Open the Hermes Web UI in a new tab via a one-use launch ticket (minted by
   // the gateway) — a plain :9120 tab has no session and shows the sign-in wall.
   const openWebUi = async () => {
-    const win = window.open('about:blank', '_blank');
+    const inApp = isInApp();
+    const win = inApp ? null : window.open('about:blank', '_blank');
     const fail = (msg: string) => {
+      if (inApp) {
+        toast.error('Could not open Web UI: ' + msg);
+        return;
+      }
       if (win) {
         win.document.title = 'Web UI failed';
-        win.document.body.innerHTML =
-          '<div style="font-family:sans-serif;padding:2rem;max-width:40rem"><h2>Could not open Web UI</h2><p>' + msg + '</p></div>';
+        // Build DOM nodes with textContent — never innerHTML with a
+        // server-provided message (an error string is not HTML-safe).
+        const box = win.document.createElement('div');
+        box.setAttribute('style', 'font-family:sans-serif;padding:2rem;max-width:40rem');
+        const h = win.document.createElement('h2');
+        h.textContent = 'Could not open Web UI';
+        const p = win.document.createElement('p');
+        p.textContent = msg;
+        box.append(h, p);
+        win.document.body.replaceChildren(box);
         win.focus();
       } else {
         alert('Could not open Web UI: ' + msg);
@@ -2099,7 +2122,8 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
       const res = await fetch(getApiUrl('/api/hermes/webapp-link'));
       const data: { success: boolean; url?: string; message?: string } = await res.json();
       if (data.success && data.url) {
-        if (win) win.location.href = data.url;
+        if (inApp) openWebUI(data.url, 'Hermes Web UI');
+        else if (win) win.location.href = data.url;
         else window.open(data.url, '_blank');
       } else {
         fail(data.message || 'unknown error');
@@ -2139,18 +2163,18 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
       <div className="mt-3 rounded-md border border-border/60 p-3 space-y-2">
         <p className="text-xs font-medium text-muted-foreground">{t('inst.connectHeader')}</p>
         <div className="flex items-center gap-2 flex-wrap">
-          <select
+          <CustomSelect
             value={connectService}
-            onChange={(e) => setConnectService(e.target.value)}
-            className="h-8 rounded-md border border-input bg-background px-2 py-1 text-xs"
-          >
-            {svcOptions.length === 0 && <option value="">{t('inst.connectNoServices')}</option>}
-            {svcOptions.map((s) => (
-              <option key={s.key} value={s.key}>
-                {s.name}{s.running ? ' ●' : ''}
-              </option>
-            ))}
-          </select>
+            onChange={(v) => setConnectService(v)}
+            triggerClassName="h-8 border border-input bg-background px-2 py-1 text-xs"
+            items={[
+              ...(svcOptions.length === 0 ? [{ value: '', label: t('inst.connectNoServices') }] : []),
+              ...svcOptions.map((s) => ({
+                value: s.key,
+                label: <>{s.name}{s.running ? ' ●' : ''}</>,
+              })),
+            ]}
+          />
           <Button
             size="sm"
             variant="outline"
@@ -2409,6 +2433,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
                     try {
                       const res = await fetch(getApiUrl('/api/installer/paiton/uninstall'), { method: 'POST' });
                       const data = await res.json();
+                      setStatusTick((x) => x + 1);
                       if (data.success) toast.success(data.message || t('inst.paitonUninstalled'));
                       else toast.error(data.message || t('inst.startFailed'));
                     } catch (e: any) {
@@ -2885,15 +2910,13 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
                 {ggufDests.length > 1 && (
                   <div className="flex items-center gap-2 pt-0.5">
                     <label className="text-[11px] text-muted-foreground shrink-0">{t('inst.gDestLabel')}</label>
-                    <select
+                    <CustomSelect
                       value={ggufDest}
-                      onChange={(e) => setGgufDest(e.target.value)}
-                      className="h-6 flex-1 min-w-[200px] rounded-md border border-input bg-transparent px-2 text-[11px] text-foreground appearance-none cursor-pointer"
-                    >
-                      {ggufDests.map((r) => (
-                        <option key={r} value={r}>{r}</option>
-                      ))}
-                    </select>
+                      onChange={(v) => setGgufDest(v)}
+                      className="flex-1 min-w-[200px]"
+                      triggerClassName="h-6 w-full border border-input bg-transparent px-2 text-[11px]"
+                      items={ggufDests.map((r) => ({ value: r, label: r }))}
+                    />
                   </div>
                 )}
               </div>
@@ -4139,17 +4162,16 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
             <div className="flex flex-wrap items-center gap-2 mt-3">
               <label className="text-xs text-muted-foreground">{t('inst.vccProfile')}</label>
               {ov?.profiles && ov.profiles.length > 0 ? (
-                <select
+                <CustomSelect
                   value={ovProfile}
-                  onChange={(e) => setOvProfile(e.target.value)}
-                  className="h-8 w-96 rounded-md border border-input bg-transparent px-2 py-1 text-xs shadow-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  {ov.profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id}{p.is_default ? ` (${t('inst.vccHermesDefault')})` : ''}{p.plugin && p.configured ? ' ✓' : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(v) => setOvProfile(v)}
+                  className="w-96"
+                  triggerClassName="h-8 w-full border border-input bg-transparent px-2 py-1 text-xs shadow-sm"
+                  items={ov.profiles.map((p) => ({
+                    value: p.id,
+                    label: <>{p.id}{p.is_default ? ` (${t('inst.vccHermesDefault')})` : ''}{p.plugin && p.configured ? ' ✓' : ''}</>,
+                  }))}
+                />
               ) : (
                 <input
                   value={ovProfile}
@@ -4245,17 +4267,16 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
             <div className="flex flex-wrap items-center gap-2 mt-3">
               <label className="text-xs text-muted-foreground">{t('inst.vccProfile')}</label>
               {vcc?.profiles && vcc.profiles.length > 0 ? (
-                <select
+                <CustomSelect
                   value={vccProfile}
-                  onChange={(e) => setVccProfile(e.target.value)}
-                  className="h-8 w-96 rounded-md border border-input bg-transparent px-2 py-1 text-xs shadow-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  {vcc.profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id}{p.is_default ? ` (${t('inst.vccHermesDefault')})` : ''}{p.installed ? ' ✓' : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(v) => setVccProfile(v)}
+                  className="w-96"
+                  triggerClassName="h-8 w-full border border-input bg-transparent px-2 py-1 text-xs shadow-sm"
+                  items={vcc.profiles.map((p) => ({
+                    value: p.id,
+                    label: <>{p.id}{p.is_default ? ` (${t('inst.vccHermesDefault')})` : ''}{p.installed ? ' ✓' : ''}</>,
+                  }))}
+                />
               ) : (
                 <input
                   value={vccProfile}
@@ -4330,7 +4351,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
   // Orderable left-column units: the page owns the saved order; the picker
   // card IS the unit (its expanded installer rides inside it via loadedCard)
   // so shuffling pickers keeps the expanded state attached to its card.
-  const LEFT_IDS = ['comfy', 'backend', 'frontend', 'system', 'media'];
+  const LEFT_IDS = ['comfy', 'cloud', 'backend', 'frontend', 'system', 'media'];
   const backendPickerCard = (
         <div className="rounded-xl border bg-card shadow-sm">
           <div className="flex min-h-[89px] items-center gap-3 pl-1 pr-4 py-3">
@@ -4469,6 +4490,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
   );
   const leftCard = (id: string) =>
     id === 'comfy' ? <ComfyUIStats onViewLogs={onViewComfyuiLogs} pollSeconds={pollSeconds} />
+    : id === 'cloud' ? <CloudCard />
     : id === 'backend' ? backendPickerCard
     : id === 'frontend' ? frontendPickerCard
     : id === 'system' ? systemPickerCard

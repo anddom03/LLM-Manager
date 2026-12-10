@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# LLM-Manager — AppImage entry point.
+#
+# The AppImage is a read-only squashfs, but the Manager writes to config/,
+# logs/ and scripts/generated/. So the payload is mirrored into a writable
+# home (default ~/.local/share/llm-manager, override: LLM_MANAGER_HOME) and
+# the SAME two processes the systemd units run are started from there:
+#   backend  : runtime/py python + wheels -> app.py        (Flask, :9100)
+#   frontend : runtime/node node          -> server.js     (Next standalone, :3100)
+#
+# 'stop' (and any manager death: window close, systemctl stop) also unloads
+# every model/container/venv the Manager started — the AppImage owns them.
+#
+# Commands:  (none) | start | stop | restart | status | logs | ports | gui | install-service | uninstall-service
+# GUI:       Bare './AppImage' opens the dashboard as a window app when a desktop
+#            session exists, else starts headless. 'gui' forces the window. The
+#            engine auto-installs into the data home on first run (~130 MB).
+#            Closing the window exits; the Manager is stopped only if the
+#            window command started it. First launch asks once (services /
+#            menu+autostart / just run); LLM_MANAGER_FIRST_RUN forces the choice.
+# Ports:     PORT (backend, default 9100)  FPORT (frontend, default 3100)
+#            'ports <bp> <fp>' saves them permanently (ports.env in the data home);
+#            real env vars still win over saved values.
+# Attach:    If an installed Manager is already running (default probe: :9000,
+#            override: MANAGER_PROBE_PORTS), the AppImage attaches to it
+#            instead of starting its own (empty) backend. ports.env API_URL
+#            overrides the choice — another URL to attach, or this instance's
+#            own port (API_URL=http://localhost:9100) to force standalone.
+# Bind:      HOST (backend, default 127.0.0.1)  FHOST (frontend, default 127.0.0.1)
+set -euo pipefail
+
+if [ -z "${APPDIR:-}" ]; then
+  echo "Run this through the AppImage (./LLM-Manager.AppImage ...)." >&2
+  exit 1
+fi
+
+SRC_APP="$APPDIR/payload/app"
+SRC_RT="$APPDIR/payload/runtime"
+HOME_DIR="${LLM_MANAGER_HOME:-$HOME/.local/share/llm-manager}"
+# Saved port config (written by the 'ports' command); env vars still override.
+if [ -f "$HOME_DIR/ports.env" ]; then set -a; . "$HOME_DIR/ports.env"; set +a; fi
+LOGS="$HOME_DIR/logs"
+RUN="$HOME_DIR/run"
+BACKEND_PORT="${PORT:-9100}"
+FRONTEND_PORT="${FPORT:-3100}"
+HOST_BIND="${HOST:-127.0.0.1}"
+FRONTEND_HOST="${FHOST:-127.0.0.1}"
+API_URL="${API_URL:-http://localhost:${BACKEND_PORT}}"
+STAMP_FILE="$HOME_DIR/.install-stamp"
+
+PY="$HOME_DIR/runtime/py/bin/python3"
+NODE="$HOME_DIR/runtime/node/bin/node"
+
+sync_payload() {
+  command -v rsync >/dev/null || { echo "rsync is required to run LLM-Manager from an AppImage" >&2; exit 1; }
+  local stamp
+  stamp="$(cat "$SRC_APP/VERSION" 2>/dev/null || echo unknown)-$(cat "$SRC_APP/BUILD_STAMP" 2>/dev/null || echo 0)"
+  if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null)" != "$stamp" ]; then
+    mkdir -p "$HOME_DIR"
+    echo "Installing LLM-Manager to $HOME_DIR ..."
+    # No --delete: user config lives under app/config/ (gitignored files are
+    # not in the payload) and survives AppImage upgrades.
+    rsync -a "$SRC_APP/" "$HOME_DIR/app/"
+    rsync -a "$SRC_RT/" "$HOME_DIR/runtime/"
+    echo "$stamp" > "$STAMP_FILE"
+  fi
+}
+
+alive() {
+  local pid
+  pid="$(cat "$RUN/$1.pid" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+load_security_env() {
+  # Mirrors EnvironmentFile=-<repo>/config/security.env in the systemd units.
+  if [ -f "$HOME_DIR/app/config/security.env" ]; then
+    set -a; . "$HOME_DIR/app/config/security.env"; set +a
+  fi
+}
+
+# Resolve which API the frontend proxies: explicit API_URL (ports.env) wins;
+# otherwise ATTACH to a Manager that is ALREADY RUNNING (the systemd install,
+# default :9000) so both surfaces share one source of truth; otherwise run
+# this AppImage's own backend (stopped with it). An explicit API_URL equal to
+# our own port (API_URL=http://localhost:9100) forces standalone even when
+# another Manager runs. $MANAGER_PROBE_PORTS overrides the probe list.
+own_api() {
+  case "$API_URL" in
+    "http://localhost:${BACKEND_PORT}"|"http://127.0.0.1:${BACKEND_PORT}"|"http://[::1]:${BACKEND_PORT}") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+resolve_api() {
+  local quiet="${1:-0}" p body
+  if ! own_api; then EXT_API=1; return; fi
+  for p in ${MANAGER_PROBE_PORTS:-9000}; do
+    # /api/totals is Manager-specific and cheap; the body check stops
+    # attaching to some unrelated service that happens to hold the port.
+    body="$(curl -fs -m 2 "http://127.0.0.1:${p}/api/totals" 2>/dev/null || true)"
+    case "$body" in *active_seconds*)
+      API_URL="http://127.0.0.1:${p}"
+      EXT_API=1
+      [ "$quiet" = 1 ] || echo "Attaching to the running Manager on :${p} (no separate backend will start)."
+      return ;;
+    esac
+  done
+  EXT_API=0
+}
+
+do_start() {
+  sync_payload
+  mkdir -p "$LOGS" "$RUN"
+  load_security_env
+  STARTED=0
+  # A live stack under the CURRENT config is left alone (no probe): an
+  # explicit attach or our own live backend plus the frontend = running.
+  if own_api; then EXT_API=0; else EXT_API=1; fi
+  if { [ "$EXT_API" -eq 1 ] || alive backend; } && alive frontend; then
+    echo "Already running — dashboard: http://localhost:${FRONTEND_PORT}  API: $API_URL"
+    return 0
+  fi
+  # Deciding a fresh start: attach to an already-running Manager if one
+  # answers, otherwise this AppImage runs (and owns) its own backend.
+  resolve_api
+  # A running Next proxies the manifest frozen when IT spawned; if the API
+  # resolution changed, restart it so the repoint below takes effect.
+  local i
+  if alive frontend; then
+    kill "$(cat "$RUN/frontend.pid")" 2>/dev/null || true
+    for i in $(seq 1 20); do alive frontend || break; sleep 0.5; done
+  fi
+  # Same for a private backend from a previous standalone run: an attach
+  # means it is ours to retire (its exit handler unloads its models).
+  if [ "$EXT_API" -eq 1 ] && alive backend; then
+    kill "$(cat "$RUN/backend.pid")" 2>/dev/null || true
+    for i in $(seq 1 40); do alive backend || break; sleep 1; done
+  fi
+  [ -x "$PY" ] || { echo "runtime missing at $PY — re-run: $0 start" >&2; exit 1; }
+  # exec keeps the daemon's real pid in $!; redirects live on the subshell so
+  # nothing spawned here holds the launching terminal's stdout open.
+  if [ "$EXT_API" -eq 0 ]; then
+  ( cd "$HOME_DIR/app" && \
+    exec env PYTHONPATH="$HOME_DIR/runtime/wheels" PYTHONUNBUFFERED=1 \
+    LLM_MANAGER_CHILD_CARE=1 \
+    LLM_MANAGER_DASHBOARD_PORT="$FRONTEND_PORT" \
+    HOST="$HOST_BIND" PORT="$BACKEND_PORT" \
+    nohup "$PY" app.py ) >>"$LOGS/backend.log" 2>&1 </dev/null &
+  echo $! >"$RUN/backend.pid"
+  fi
+  # The Next **standalone** server freezes next.config rewrites into
+  # routes-manifest.json at BUILD time (it never re-evaluates config at
+  # startup, and ignores a next.config.* sitting beside server.js). Repoint
+  # the /api proxy at this instance's backend, or the AppImage dashboard
+  # would call whatever foreign process holds the build-time port (9000).
+  MANIFEST="$HOME_DIR/app/frontend/.next/standalone/.next/routes-manifest.json"
+  if [ -f "$MANIFEST" ]; then
+    "$PY" -c '
+import json, sys
+path, api = sys.argv[1], sys.argv[2].rstrip("/")
+d = json.load(open(path))
+changed = False
+for cats in d.get("rewrites", {}).values():
+    for r in cats:
+        if r.get("source", "").startswith("/api") and str(r.get("destination", "")).startswith("http"):
+            new = api + "/api/:path*"
+            if r["destination"] != new:
+                r["destination"] = new
+                changed = True
+if changed:
+    json.dump(d, open(path, "w"), indent=2)
+' "$MANIFEST" "$API_URL" || echo "warning: could not repoint the frontend API proxy" >&2
+  fi
+  ( cd "$HOME_DIR/app/frontend/.next/standalone" && \
+    exec env NODE_ENV=production HOSTNAME="$FRONTEND_HOST" PORT="$FRONTEND_PORT" API_URL="$API_URL" \
+    nohup "$NODE" server.js ) >>"$LOGS/frontend.log" 2>&1 </dev/null &
+  echo $! >"$RUN/frontend.pid"
+  STARTED=1
+  # Wait for the dashboard to answer (up to ~15s), then report.
+  local i
+  for i in $(seq 1 30); do
+    if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:${FRONTEND_PORT}/" 2>/dev/null; then
+      echo "LLM-Manager is up."
+      echo "  Dashboard : http://localhost:${FRONTEND_PORT}"
+      if [ "$EXT_API" -eq 1 ]; then
+        echo "  API       : $API_URL  (attached — this Manager's services)"
+      else
+        echo "  API       : http://localhost:${BACKEND_PORT}"
+      fi
+      echo "  Data      : $HOME_DIR   (logs: $LOGS)"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Started but the dashboard did not answer on :${FRONTEND_PORT} within 15s." >&2
+  echo "Check: $0 logs" >&2
+  exit 1
+}
+
+do_stop() {
+  local stopped=0 owned=0 s i
+  for s in backend frontend; do
+    if alive "$s"; then
+      kill "$(cat "$RUN/$s.pid")" 2>/dev/null || true
+      [ "$s" = backend ] && owned=1
+      stopped=1
+    fi
+  done
+  # The backend's exit handler unloads every model/container/venv it manages;
+  # wait for it to finish (its TimeoutStopSec budget) before declaring done.
+  for i in $(seq 1 40); do alive backend || break; sleep 1; done
+  for s in backend frontend; do rm -f "$RUN/$s.pid"; done
+  if [ "$owned" = 1 ]; then
+    echo "Stopped (model services and containers unloaded)."
+  elif [ "$stopped" = 1 ]; then
+    echo "Stopped (attached Manager left running)."
+  else
+    echo "Not running."
+  fi
+}
+
+do_status() {
+  sync_payload >/dev/null 2>&1 || true
+  resolve_api 1   # reports the same API the frontend would use; quiet
+  if [ "$EXT_API" -eq 1 ]; then
+    echo "backend: attached to $API_URL (not started here)"
+  else
+    if alive backend; then echo "backend: running (pid $(cat "$RUN/backend.pid"))"; else echo "backend: stopped"; fi
+  fi
+  if alive frontend; then echo "frontend: running (pid $(cat "$RUN/frontend.pid"))"; else echo "frontend: stopped"; fi
+  echo "data: $HOME_DIR"
+}
+
+do_logs() {
+  tail -n 40 "$LOGS/backend.log" "$LOGS/frontend.log" 2>/dev/null || echo "no logs yet"
+}
+
+do_ports() {
+  local bp="${1:-}" fp="${2:-}"
+  if ! [[ "$bp" =~ ^[0-9]+$ && "$fp" =~ ^[0-9]+$ ]] ||
+     [ "$bp" -lt 1 ] || [ "$fp" -lt 1 ] || [ "$bp" -gt 65535 ] || [ "$fp" -gt 65535 ]; then
+    echo "usage: $0 ports <backend-port> <frontend-port>   (e.g. ports 9100 3100)" >&2
+    return 1
+  fi
+  mkdir -p "$HOME_DIR"
+  # Keep an explicit API_URL attach (it's a user choice, not a port).
+  local keep=""
+  [ -f "$HOME_DIR/ports.env" ] && keep="$(grep '^API_URL=' "$HOME_DIR/ports.env" || true)"
+  printf 'PORT=%s\nFPORT=%s\n%s\n' "$bp" "$fp" "$keep" > "$HOME_DIR/ports.env"
+  echo "Saved: API :$bp, dashboard :$fp ($HOME_DIR/ports.env). Restart to apply."
+}
+
+is_up() {
+  # A live stack = frontend up plus the API it uses: our own backend pid,
+  # or (quietly resolved) an attach target. (There was a running_pids here
+  # that was never defined — is_up then always failed, so every GUI run
+  # claimed it had started the stack and stopped it on window close.)
+  alive frontend || return 1
+  alive backend && return 0
+  resolve_api 1
+  [ "$EXT_API" -eq 1 ]
+}
+
+first_run_choice() {
+  # Prints the first-run answer: 0 = just run, 10 = menu+autostart,
+  # 11 = install as services. The dialog only appears on a real desktop.
+  case "${LLM_MANAGER_FIRST_RUN:-}" in
+    run) echo 0; return ;;
+    autostart) echo 10; return ;;
+    service) echo 11; return ;;
+  esac
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ "${QT_QPA_PLATFORM:-}" != offscreen ]; then
+    local code=0
+    PYTHONNOUSERSITE=1 PYTHONPATH="$HOME_DIR/gui${PYTHONPATH:+:$PYTHONPATH}" \
+      "$PY" "$HOME_DIR/app/gui.py" --first-run || code=$?
+    echo "$code"
+  else
+    echo 0
+  fi
+}
+
+do_autostart() {
+  # Keep it portable: app-menu entry + login autostart, both pointing at the
+  # AppImage file itself (no system copies, no services).
+  if [ -z "${APPIMAGE:-}" ]; then
+    echo "Menu/autostart needs the AppImage's own path, unavailable in extract-and-run mode — skipped."
+    return 0
+  fi
+  local entry="$HOME/.local/share/applications/llm-manager.desktop"
+  mkdir -p "$HOME/.config/autostart" "$HOME/.local/share/applications"
+  cat > "$entry" <<EOF
+[Desktop Entry]
+Type=Application
+Name=LLM Manager
+Comment=Local LLM model manager
+Exec="$APPIMAGE"
+Icon=$HOME_DIR/app/assets/favicon.svg
+Terminal=false
+Categories=Utility;
+EOF
+  cp "$entry" "$HOME/.config/autostart/llm-manager.desktop"
+  echo "Added to the app menu and login autostart (opens a window at login from $APPIMAGE)."
+}
+
+do_gui() {
+  # The dashboard in a real OS window (pywebview + Qt WebEngine, installed
+  # on first use into the data home — the base image stays lean).
+  # MUST sync first: the window runs $HOME_DIR/app/gui.py, and when the
+  # Manager is already serving, do_start (which also syncs) is skipped —
+  # without this the window silently runs the PREVIOUS payload's gui.py
+  # (v0.5.429 pop-out report: tabs shipped in 0.5.429, the attached-launch
+  # path kept launching the 0.5.428 extra-window code).
+  sync_payload
+  local started_by_gui=0
+  is_up || { do_start; if [ "${STARTED:-0}" = 1 ]; then started_by_gui=1; fi; }
+  local guidir="$HOME_DIR/gui"
+  local marker="$guidir/.engine" want="pywebview6+pyqt6+qtpy"
+  if [ ! -f "$marker" ] || [ "$(cat "$marker" 2>/dev/null)" != "$want" ]; then
+    echo "First GUI run: installing the window engine (~130 MB download, one time) ..."
+    rm -rf "$guidir"; mkdir -p "$guidir"
+    "$PY" -m ensurepip >/dev/null 2>&1 || true
+    PYTHONNOUSERSITE=1 "$PY" -m pip install --quiet --only-binary=:all: \
+        --target "$guidir" pyqt6 pyqt6-webengine \
+      && PYTHONNOUSERSITE=1 "$PY" -m pip install --quiet --upgrade \
+        --target "$guidir" "pywebview>=6" qtpy \
+      || { rm -rf "$guidir"; echo "GUI engine install failed — the web UI at http://localhost:$FRONTEND_PORT still works." >&2; return 1; }
+    echo "$want" > "$marker"
+  fi
+  # First launch: ask (once, on a real desktop) how to stay installed. The
+  # AppImage is its own installer: services, menu+autostart, or nothing.
+  # LLM_MANAGER_FIRST_RUN=run|autostart|service overrides the question.
+  if [ ! -f "$HOME_DIR/.launched" ]; then
+    : > "$HOME_DIR/.launched"
+    case "$(first_run_choice)" in
+      11) if do_install_service; then return 0; fi
+          echo "Service install failed — staying in app-run mode." ;;
+      10) do_autostart ;;
+    esac
+  fi
+  echo "Opening the dashboard window (closing it will exit) ..."
+  local window_failed=0
+  PYTHONNOUSERSITE=1 \
+  PYTHONPATH="$guidir${PYTHONPATH:+:$PYTHONPATH}" \
+  QTWEBENGINE_DISABLE_SANDBOX="${QTWEBENGINE_DISABLE_SANDBOX:-1}" \
+    "$PY" "$HOME_DIR/app/gui.py" --url "http://127.0.0.1:$FRONTEND_PORT" || window_failed=1
+  if [ "$window_failed" = 1 ]; then
+    echo "Window did not open — the Manager keeps running; open http://localhost:$FRONTEND_PORT in a browser." >&2
+  elif [ "$started_by_gui" = 1 ]; then
+    echo "Window closed — stopping LLM-Manager (it was started by this command)."
+    do_stop
+  fi
+}
+
+do_default() {
+  # Bare launch: window app on a desktop, headless start on a server.
+  if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${QT_QPA_PLATFORM:-}" ]; then
+    do_gui
+  else
+    echo "No desktop session detected — starting in the background ('gui' forces a window)."
+    do_start
+  fi
+}
+
+UNIT_DIR="$HOME/.config/systemd/user"
+
+do_install_service() {
+  sync_payload
+  # Service mode must be self-contained (starts at login): the units always
+  # run their own backend, so an attach resolution from this shell must not
+  # leak into the frontend unit's API_URL.
+  API_URL="http://localhost:${BACKEND_PORT}"
+  mkdir -p "$UNIT_DIR"
+  for s in backend frontend; do rm -f "$UNIT_DIR/llm-manager-$s.service"; done
+  cat > "$UNIT_DIR/llm-manager-backend.service" <<EOF
+[Unit]
+Description=LLM Model Manager Backend (AppImage install)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=$HOME_DIR/app
+Environment="HOST=$HOST_BIND"
+Environment="PORT=$BACKEND_PORT"
+Environment="PYTHONPATH=$HOME_DIR/runtime/wheels"
+Environment="PYTHONUNBUFFERED=1"
+Environment="LLM_MANAGER_CHILD_CARE=1"
+Environment="LLM_MANAGER_DASHBOARD_PORT=$FRONTEND_PORT"
+EnvironmentFile=-$HOME_DIR/app/config/security.env
+ExecStart=$PY $HOME_DIR/app/app.py
+Restart=always
+RestartSec=10
+KillMode=process
+# The exit handler unloads model services (docker stop scripts get ~8s each),
+# so allow generous stop time before SIGKILL.
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target
+EOF
+  cat > "$UNIT_DIR/llm-manager-frontend.service" <<EOF
+[Unit]
+Description=LLM Model Manager Frontend (AppImage install)
+After=network.target llm-manager-backend.service
+Requires=llm-manager-backend.service
+
+[Service]
+Type=simple
+WorkingDirectory=$HOME_DIR/app/frontend/.next/standalone
+Environment="NODE_ENV=production"
+Environment="HOSTNAME=$FRONTEND_HOST"
+Environment="PORT=$FRONTEND_PORT"
+Environment="API_URL=$API_URL"
+ExecStart=$NODE $HOME_DIR/app/frontend/.next/standalone/server.js
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  # Move from app-run mode to service mode so two backends never fight.
+  do_stop >/dev/null 2>&1 || true
+  systemctl --user enable --now llm-manager-backend.service llm-manager-frontend.service
+  echo "Installed as user services (start at login): llm-manager-backend / llm-manager-frontend"
+  echo "Dashboard: http://localhost:${FRONTEND_PORT}"
+}
+
+do_uninstall_service() {
+  systemctl --user disable --now llm-manager-backend.service llm-manager-frontend.service 2>/dev/null || true
+  rm -f "$UNIT_DIR/llm-manager-backend.service" "$UNIT_DIR/llm-manager-frontend.service"
+  systemctl --user daemon-reload
+  echo "Service units removed. Your config stays in $HOME_DIR (delete to reset)."
+}
+
+case "${1:-default}" in
+  default) do_default ;;
+  start) do_start ;;
+  stop) do_stop ;;
+  restart) do_stop; do_start ;;
+  status) do_status ;;
+  logs) do_logs ;;
+  ports) do_ports "${2:-}" "${3:-}" ;;
+  gui) do_gui ;;
+  install-service) do_install_service ;;
+  uninstall-service) do_uninstall_service ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

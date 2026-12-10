@@ -30,7 +30,122 @@ import platform_compat as pc
 import basalt_tools
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
-CORS(app)
+
+# ── Security gates ──────────────────────────────────────────────────────────
+# Local-first. The dashboard browser talks to us ONLY through the Next.js
+# (:3000) proxy, which stamps every request with X-Manager-Proxy: 1. So:
+#   * MANAGER_TOKEN unset  -> loopback only (proxy, CLI, self-calls). Any
+#     non-local caller is refused, even if HOST was opened by mistake.
+#   * MANAGER_TOKEN set    -> proxied traffic must carry the token
+#     (X-Manager-Token header or ?token=...); the browser gets it once via
+#     http://<host>:3000/?token=<token>. Direct loopback CLI keeps working
+#     without it. Bind stays a second wall: HOST defaults to 127.0.0.1.
+# Mutating requests from a browser must carry an Origin matching the
+# dashboard (CORS alone does NOT stop drive-by POSTs to localhost).
+MANAGER_TOKEN = os.environ.get('MANAGER_TOKEN', '').strip()
+# The dashboard (frontend) port. Production is 3000; the AppImage runs the
+# pair on 3100/9100. The origin/host walls below must accept whichever one
+# this instance actually serves, or the AppImage GUI locks itself out.
+DASHBOARD_PORT = int(os.environ.get('LLM_MANAGER_DASHBOARD_PORT') or 3000)
+app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # no giant-upload DoS
+
+def _origin_ok(origin):
+    """Browser Origin must be a local dashboard. A loopback name on ANY port
+    is allowed (dev :3000, AppImage :3100, ...): the rebinding wall is the
+    Host check, not a pinned port — and the Manager serves its own dashboard
+    on whichever port the deployment picked. Non-loopback origins must be
+    addressed as our own host AND carry the dashboard port."""
+    if not origin:
+        return True  # CLI/SDK never send Origin
+    import urllib.parse as _up
+    o = _up.urlsplit(origin)
+    if o.scheme not in ('http', 'https'):
+        return False
+    if o.hostname in ('localhost', '127.0.0.1', '::1'):
+        return True
+    me = _up.urlsplit('//' + (request.host or '')).hostname or ''
+    return o.hostname == me and o.port == DASHBOARD_PORT
+
+CORS(app, origins=[re.compile(r'^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$')])
+
+_RFC1918 = re.compile(r'(?:(?:192\.168|10)\.\d{1,3}\.\d{1,3}|'
+                     r'172\.(?:1[6-9]|2\d|3[01])\.\d{1,3})\.\d{1,3}$')
+_token_fails = {}          # ip -> (count, window_start)
+_token_fails_lock = threading.Lock()
+
+def _host_ok_local():
+    """A local caller must address us by a loopback name, a LAN IP literal,
+    or the dashboard port (the :3000 proxy forwards the browser's Host).
+    Real users never hit :9000 under a domain name — DNS rebinding does."""
+    me = urllib.parse.urlsplit('//' + (request.host or '')).hostname or ''
+    if not me:
+        return True  # pre-HTTP/1.1 client with no Host header
+    if me in ('localhost', '127.0.0.1', '::1') or _RFC1918.fullmatch(me):
+        return True
+    return (request.host or '').endswith(f':{DASHBOARD_PORT}')
+
+def _token_throttled(remote):
+    with _token_fails_lock:
+        now = time.time()
+        n, start = _token_fails.get(remote, (0, now))
+        if now - start > 60:
+            n, start = 0, now
+        n += 1
+        _token_fails[remote] = (n, start)
+        return n > 8
+
+@app.before_request
+def _security_gate():
+    if not request.path.startswith('/api/'):
+        return None
+    # Browser-only headers: curl/urllib never send Origin or Sec-Fetch-*,
+    # so these walls reject drive-by abuse without touching CLI/scripts.
+    if request.headers.get('Sec-Fetch-Site', '') == 'cross-site':
+        # blind <img>/<iframe>/form hits from other sites (no Origin sent)
+        return jsonify({'success': False, 'message':
+            'blocked: cross-site browser request'}), 403
+    if not _origin_ok(request.headers.get('Origin', '')):
+        # covers GETs too — a cross-origin fetch carries Origin even when
+        # the body is unreadable, stopping rebinding-style blind reads/writes
+        return jsonify({'success': False, 'message':
+            'blocked: browser Origin is not the Manager dashboard'}), 403
+    proxied = request.headers.get('X-Manager-Proxy') == '1'
+    remote = (request.remote_addr or '').removeprefix('::ffff:')
+    local = remote in ('127.0.0.1', '::1')
+    if local and not _host_ok_local():
+        return jsonify({'success': False, 'message':
+            'blocked: request Host is not a local address '
+            '(DNS-rebinding protection)'}), 403
+    if MANAGER_TOKEN:
+        import hmac
+        supplied = request.headers.get('X-Manager-Token') or request.args.get('token') or ''
+        if hmac.compare_digest(supplied, MANAGER_TOKEN):
+            _token_fails.pop(remote, None)
+            return None
+        if not proxied and local:
+            return None  # local CLI/scripts/self-calls need no token
+        if _token_throttled(remote):
+            return jsonify({'success': False,
+                            'message': 'too many bad tokens — wait a minute'}), 429
+        return jsonify({'success': False, 'message':
+            'Manager token required — open the dashboard once as '
+            'http://<host>:3000/?token=<MANAGER_TOKEN>'}), 403
+    # No token configured: serve localhost (proxy or direct). A non-local
+    # caller can only reach us if HOST was opened — refuse it explicitly.
+    if local:
+        return None
+    return jsonify({'success': False, 'message':
+        'This Manager has no MANAGER_TOKEN set, so it only serves localhost. '
+        'Set MANAGER_TOKEN (see README) to allow LAN access.'}), 403
+
+@app.errorhandler(413)
+def _upload_too_large(e):
+    return jsonify({'success': False,
+                    'message': 'upload too large (32 MB limit)'}), 413
+
+# Process start stamp — served on /api/system so the UI can tell when the
+# backend has ACTUALLY come back after a self-restart (restore/rollback),
+# instead of racing the old process that is still answering for a moment.
 
 # Per-service state for computing live token rates (rolling window of samples)
 from collections import deque
@@ -628,6 +743,12 @@ def _check_service_status_uncached(service_key):
                 port = service.get('port', service.get('default_params', {}).get('port', 8000))
                 port_accessible = _port_health(port)
 
+                # GPU VRAM held by this process (0.0 for non-GPU processes).
+                # (Lost in the bb0d7df refactor — process cards then returned
+                # status:'error' on every poll. Never restart a running GPU
+                # service to prove this; unit-checked below.)
+                gpu_memory = get_process_gpu_usage(pid)
+
                 # A live process and a usable model are different things. Every
                 # loader here keeps its HTTP server up even when no model is
                 # loaded — LM Studio does it after a failed load ('unable to
@@ -863,6 +984,9 @@ def get_services():
             'model': service.get('model'),
             'full_name': service.get('full_name') or service.get('model'),
             'context': live_context(key, port, default_params),
+            # Crash supervisor state for this card (restarts in last 30 min,
+            # gave-up flag, last classified death) — drives the card badge.
+            'watchdog': _watchdog_view(key),
             **status
         }
         if status.get('status') == 'running' and (service.get('loader') or '') == 'strata':
@@ -2530,19 +2654,9 @@ def _get_gpu_vram_gb(gpu_index):
     except Exception:
         pass
     if gpu_index not in _VRAM_TOTALS_GB:
-        # No rocm-smi (NVIDIA, Windows): the GPU monitor's total, in MB.
-        try:
-            for g in get_gpu_info() or []:
-                gb = (g.get('memory_total') or 0) / 1024
-                if gb >= 1.0:
-                    _VRAM_TOTALS_GB[int(g['index'])] = gb
-                    _VRAM_TOTALS_TS[int(g['index'])] = time.monotonic()
-        except Exception:
-            pass
-
-    if gpu_index not in _VRAM_TOTALS_GB:
-        # No rocm-smi (an NVIDIA box, or a kernel without it): the GPU monitor
-        # already knows the card total. Without this every NVIDIA card silently
+        # No rocm-smi (an NVIDIA box, a Windows box, or a kernel without it):
+        # the GPU monitor already knows the card total. Without this every
+        # NVIDIA card silently
         # got the 16 GB default below — a 12 GB RTX 4080 was given 4 GB of
         # phantom VRAM in every context/fit estimate (found by the fork
         # anddom03/LLM-Manager while porting to Windows).
@@ -3363,6 +3477,12 @@ def stop_service(service_key):
     if status['status'] != 'running':
         return jsonify({'success': False, 'message': 'Service is not running'})
 
+    # The watchdog must know this death was requested, not a crash.
+    WATCHDOG.setdefault(service_key, {'prev_running': True, 'stop_ts': time.time(),
+                                      'restarts': deque(maxlen=RESTART_MAX + 2),
+                                      'gaveup': False, 'wd_restarted': False,
+                                      'last_cause': ''})['stop_ts'] = time.time()
+
     try:
         # Run the stop script. 90s budget on purpose: docker stop scripts run
         # `docker stop --time 60` and block until the container actually
@@ -3468,6 +3588,10 @@ def remove_service(service_key):
     # Stop the service first (if running)
     status = check_service_status(service_key, force=True)
     if status.get('status') == 'running':
+        WATCHDOG.setdefault(service_key, {'prev_running': True, 'stop_ts': time.time(),
+                                          'restarts': deque(maxlen=RESTART_MAX + 2),
+                                          'gaveup': False, 'wd_restarted': False,
+                                          'last_cause': ''})['stop_ts'] = time.time()
         try:
             pc.run_script(service['stop_script'], timeout=30)
         except Exception as e:
@@ -3519,26 +3643,38 @@ def remove_service(service_key):
         'deleted_scripts': deleted_scripts,
     })
 
-@app.route('/api/stop_all', methods=['POST'])
-def stop_all():
-    """Stop ALL services (unload every model). Used by the top-of-page 'Unload all' button.
+def _stop_all_local(shutdown=False):
+    """Stop every running service (the body of /api/stop_all, callable without
+    a request context — the AppImage's shutdown handler uses it so the manager
+    dying also unloads the models and containers it manages).
 
-    Iterates every service in services.json, runs its stop_script if running, and returns
-    a per-service result. Idempotent — already-stopped services are reported as such.
+    shutdown=True uses a short per-script budget: a dying process must not sit
+    in `docker stop --time 60` for a minute while systemd counts down toward
+    SIGKILL. Idempotent — already-stopped services are reported as such.
     """
     results = {}
-    for key, service in SERVICES.items():
+    for key, service in list(SERVICES.items()):
         status = check_service_status(key, force=True)
         if status.get('status') == 'running':
+            WATCHDOG.setdefault(key, {'prev_running': True, 'stop_ts': time.time(),
+                                      'restarts': deque(maxlen=RESTART_MAX + 2),
+                                      'gaveup': False, 'wd_restarted': False,
+                                      'last_cause': ''})['stop_ts'] = time.time()
             try:
-                result = pc.run_script(service['stop_script'], timeout=30)
+                result = pc.run_script(service['stop_script'], timeout=8 if shutdown else 30)
                 ok = result.returncode == 0
                 results[key] = {'success': ok, 'message': 'stopped' if ok else result.stderr}
             except Exception as e:
                 results[key] = {'success': False, 'message': str(e)}
         else:
             results[key] = {'success': True, 'message': 'not running'}
-    return jsonify({'success': True, 'results': results})
+    return results
+
+
+@app.route('/api/stop_all', methods=['POST'])
+def stop_all():
+    """Stop ALL services (unload every model). Used by the top-of-page 'Unload all' button."""
+    return jsonify({'success': True, 'results': _stop_all_local()})
 
 @app.route('/api/hermes/switch', methods=['POST'])
 def switch_hermes_port():
@@ -3684,11 +3820,17 @@ def set_hermes_context():
 # (scripts/register_ov_mcp.sh). The harness URL is resolved by the same
 # /api/hermes/webapp-link endpoint the chat buttons already call, so the
 # frontend contract is unchanged.
-CHAT_HARNESS_KINDS = ('hermes', 'opencode', 'openclaw', 'openhands')
+CHAT_HARNESS_KINDS = ('hermes', 'opencode', 'openclaw', 'openhands', 'localai', 'litellm')
 _harness_procs = {}          # service_key (or '__openhands__') -> Popen we started
 
 
 def _harness_bin(kind):
+    if kind == 'localai':
+        # LocalAI is a media-catalog engine, not an npm tool: the binary is
+        # there whenever its card shows installed.
+        d = os.path.expanduser(str(installer.MEDIA_BACKENDS['localai']['dir']))
+        p = os.path.join(d, 'local-ai')
+        return p if os.access(p, os.X_OK) else None
     bins = {'opencode': 'opencode', 'openclaw': 'openclaw', 'openhands': 'agent-canvas'}
     name = bins.get(kind)
     if not name:
@@ -3711,14 +3853,57 @@ def _port_listening(port, host='127.0.0.1'):
         return False
 
 
+def _harness_base_url(service_key, service):
+    """The OpenAI-compatible URL a harness should be pointed at. Cloud endpoint
+    cards carry their provider's own URL (chat_base_url); service cards resolve
+    to the engine port (or the metrics shim in front of it)."""
+    b = (service.get('chat_base_url') or '').strip()
+    if b:
+        return b.rstrip('/')
+    return f'http://127.0.0.1:{_service_api_port(service_key, service)}/v1'
+
+
+def _harness_opencode_port(service_key):
+    """One `opencode serve` per card on a stable port. Cards under SERVICES
+    keep the historical 4711+index map; cloud cards (key 'cloud-<eid>') live
+    from 4761 up so they can never land on a service's port."""
+    if service_key in SERVICES:
+        return 4711 + sorted(SERVICES).index(service_key)
+    if service_key.startswith('cloud-'):
+        eid = service_key[len('cloud-'):]
+        ids = sorted(_cloud_load().keys())
+        return 4761 + (ids.index(eid) if eid in ids else 0)
+    return 4711
+
+
+def _cloud_ep_for_key(service_key):
+    """Reverse of the 'cloud-<eid>' harness key back to the cloud.json record
+    ({} for anything else) — needed by _stop_harness' openhands sweep."""
+    if service_key.startswith('cloud-'):
+        return _cloud_load().get(service_key[len('cloud-'):]) or {}
+    return {}
+
+
 def _stop_harness(service_key):
     """Terminate a harness process this backend started for the service."""
     p = _harness_procs.pop(service_key, None)
+    # LocalAI: drop this card's proxy model, but the engine itself stays up —
+    # its lifecycle belongs to the media card, the user may be chatting with
+    # LocalAI-served gallery models right now.
+    if (SERVICES.get(service_key) or _cloud_ep_for_key(service_key)).get(
+            'chat_harness') == 'localai':
+        try:
+            d = Path(os.path.expanduser(str(installer.MEDIA_BACKENDS['localai']['dir'])))
+            (d / 'models' / f'{_localai_harness_name(service_key)}.yaml').unlink(missing_ok=True)
+            (d / '.manager-keys' / f'{_localai_harness_name(service_key)}.key').unlink(missing_ok=True)
+        except Exception:
+            pass
     # Agent Canvas is shared across services AND daemonizes: the launcher
     # handle dies while its node/uvx children keep running under their own
     # process groups — pattern-kill the whole stack when the service being
     # stopped uses it (the next Chat click relaunches it).
-    if (SERVICES.get(service_key) or {}).get('chat_harness') == 'openhands':
+    if (SERVICES.get(service_key) or _cloud_ep_for_key(service_key)).get(
+            'chat_harness') == 'openhands':
         _harness_procs.pop('__openhands__', None)
         for pat in ('agent-canvas', 'openhands-agent-server', 'openhands-automation'):
             try:
@@ -3752,9 +3937,8 @@ def _openclaw_point_at(service_key, service):
     model_id = _service_model_id(service_key, service)
     if not model_id:
         return
-    api_port = _service_api_port(service_key, service)
     want_provider = {
-        'baseUrl': f'http://127.0.0.1:{api_port}/v1',
+        'baseUrl': _harness_base_url(service_key, service),
         'api': 'openai-completions',
         # Loopback providers with no card key = auth 'none' semantics; cards
         # WITH a key (Strata engines enforce one) keep the card's own key.
@@ -3802,14 +3986,14 @@ def _openhands_point_at(service_key, service):
         time.sleep(2.5)
     if not sess_key:
         return
-    # Engine port, or the metrics shim in front of it when the shim is really
-    # serving this card (see _service_api_port).
-    api_port = _service_api_port(service_key, service)
+    # Engine port (or the metrics shim in front of it), or the provider's own
+    # URL for cloud endpoint cards (see _harness_base_url).
+    base = _harness_base_url(service_key, service)
     card_key = service.get('api_key') or ''
     model_id = None
     try:  # live /v1/models: Strata serves its own lowercased id, not the card name
         import urllib.request
-        req = urllib.request.Request(f'http://127.0.0.1:{api_port}/v1/models',
+        req = urllib.request.Request(f'{base}/models',
                                      headers={'Authorization': f'Bearer {card_key}'})
         model_id = json.loads(urllib.request.urlopen(req, timeout=10).read())['data'][0]['id']
     except Exception:
@@ -3817,7 +4001,7 @@ def _openhands_point_at(service_key, service):
     if not model_id:
         return
     body = json.dumps({'llm': {'model': f'openai/{model_id}',
-                               'base_url': f'http://127.0.0.1:{api_port}/v1',
+                               'base_url': base,
                                'api_key': card_key,
                                'max_input_tokens': 32768, 'max_output_tokens': 4096,
                                'stream': False},
@@ -3836,9 +4020,94 @@ def _openhands_point_at(service_key, service):
         pass  # canvas may not expose profile endpoints on older versions
 
 
+def _localai_harness_name(service_key):
+    """File/model name of the per-service LocalAI proxy config."""
+    return 'manager-' + re.sub(r'[^a-z0-9]+', '-', service_key.lower()).strip('-')
+
+
+def _ov_mcp_conf():
+    """(base_url, account, user, api_key) for the OpenViking MCP bridge, or
+    None when OpenViking isn't installed / has no usable key."""
+    conf = Path.home() / '.openviking' / 'ovcli.conf'
+    if not conf.exists():
+        return None
+    try:
+        c = json.loads(conf.read_text())
+    except Exception:
+        return None
+    key = c.get('api_key') or c.get('root_api_key') or ''
+    if not key:
+        return None
+    return ((c.get('url') or 'http://127.0.0.1:1934').rstrip('/'),
+            c.get('account', 'j'), c.get('user', 'j'), key)
+
+
+def _ov_mcp_for_localai():
+    """The `mcp:` block LocalAI model configs take, wiring the same OpenViking
+    MCP bridge every harness shares — or None when OpenViking isn't installed.
+    LocalAI's model-level remote MCP speaks static bearer tokens; the OV
+    bridge accepts that when account/user ride in the URL (verified live).
+    Model-level MCP reaches LocalAI's backend agent loop; the 5.x chat app
+    additionally needs the instance connector below (verified live)."""
+    m = _ov_mcp_conf()
+    if not m:
+        return None
+    base, account, user, key = m
+    url = f'{base}/mcp?account_id={account}&user_id={user}'
+    servers = {'mcpServers': {'openviking': {'url': url, 'token': key}}}
+    # auto: plain /v1/chat/completions clients cannot send metadata.mcp_servers,
+    # so enable every configured server when the request names none.
+    return {'auto': True, 'remote': json.dumps(servers, indent=2)}
+
+
+def _ov_mcp_connector_payload():
+    """POST body for LocalAI's instance-level MCP connector registry
+    (/api/chats/mcp-connectors) — the ONLY way its 5.x chat app attaches MCP
+    tools; model yaml mcp: blocks never show up in the chat tool list. The
+    bridge wants the account/user headers plus the bearer key (verified live:
+    connector test lists all 27 OV tools). None when OV isn't installed."""
+    m = _ov_mcp_conf()
+    if not m:
+        return None
+    base, account, user, key = m
+    return {'name': 'openviking', 'transport': 'http', 'url': f'{base}/mcp',
+            'headers': {'X-OpenViking-Account': account, 'X-OpenViking-User': user},
+            'token': key, 'enabled': True}
+
+
+def _seed_localai_ov_connectors(port):
+    """Create the OpenViking connector on the LocalAI instance once so every
+    chat — proxy models AND LocalAI's own gallery models — gets viking
+    recall/write-back as chat tools. Best-effort: an older LocalAI without
+    the endpoint, or a bridge that's down, just leaves chats as they were."""
+    payload = _ov_mcp_connector_payload()
+    if not payload:
+        return
+    try:
+        import requests
+        b = f'http://127.0.0.1:{port}'
+        # A loopback OV bridge counts as 'private' to LocalAI's SSRF guard,
+        # which refuses connector URLs by default.
+        requests.post(f'{b}/api/settings',
+                      json={'mcp_connectors_allow_private': True}, timeout=5)
+        r = requests.get(f'{b}/api/chats/mcp-connectors', timeout=5)
+        if payload['name'] in {c.get('name') for c in (r.json() or {}).get('connectors', [])}:
+            return
+        requests.post(f'{b}/api/chats/mcp-connectors', json=payload, timeout=10)
+    except Exception:
+        pass
+
+
 def _start_harness(kind, service_key, service):
     """Ensure the harness web UI answers and return its URL. Raises with a
     user-readable message when the harness is missing or won't come up."""
+    if kind == 'litellm':
+        # 'Harness' here means the gateway itself: ensure it is up with fresh
+        # routes and hand back its URL.
+        ok, msg = _litellm_ensure_running()
+        if not ok:
+            raise RuntimeError(msg)
+        return f'http://127.0.0.1:{installer.MEDIA_BACKENDS["litellm"]["port"]}/'
     binp = _harness_bin(kind)
     if not binp:
         raise RuntimeError(f'{kind} is not installed — install it from the Frontend Installers first.')
@@ -3898,7 +4167,7 @@ def _start_harness(kind, service_key, service):
         # One `opencode serve` per service on a stable port, with a
         # per-service config dir pointing OpenCode at THIS service's
         # OpenAI-compatible endpoint (opencode.json in cwd is honoured).
-        port = 4711 + (sorted(SERVICES).index(service_key) if service_key in SERVICES else 0)
+        port = _harness_opencode_port(service_key)
         cfg = Path.home() / '.llm-manager' / 'harness' / 'opencode' / service_key
         # OpenCode sessions must anchor to a working directory; the picker it
         # shows otherwise confuses chat-only users. Land straight in a new
@@ -3912,16 +4181,16 @@ def _start_harness(kind, service_key, service):
         if not (p and p.poll() is None):
             cfg.mkdir(parents=True, exist_ok=True)
             # Engine port, or the metrics shim in front of it when the shim is
-            # really serving this card (see _service_api_port) — a shim that is
+            # really serving this card (see _harness_base_url) — a shim that is
             # only listening turns the harness silent instead of informative.
-            api_port = _service_api_port(service_key, service)
+            # Cloud cards: the provider URL itself.
             model_id = _service_model_id(service_key, service)
             conf = {
                 '$schema': 'https://opencode.ai/config.json',
                 'provider': {'llmmanager': {
                     'npm': '@ai-sdk/openai-compatible',
                     'name': service.get('name') or 'LLM-Manager',
-                    'options': {'baseURL': f'http://127.0.0.1:{api_port}/v1',
+                    'options': {'baseURL': _harness_base_url(service_key, service),
                                 'apiKey': service.get('api_key', '')},
                 }},
             }
@@ -3938,6 +4207,103 @@ def _start_harness(kind, service_key, service):
                 return f'http://127.0.0.1:{port}'
             time.sleep(0.5)
         raise RuntimeError(f'opencode serve did not come up on :{port} — run "opencode serve" by hand to see the error.')
+    if kind == 'localai':
+        # LocalAI is an engine AND a full web frontend: its UI talks to
+        # LocalAI's own /v1, and a 'cloud-proxy' model config makes any
+        # OpenAI-compatible endpoint one of its models. So write a
+        # per-service proxy model pointing at THIS card and hand back the
+        # UI on its engine port — same zero-manual-steps rule as the other
+        # harnesses. LocalAI hot-loads model configs; the engine itself is
+        # left owned by its media card (not a per-service harness process).
+        spec = installer.MEDIA_BACKENDS['localai']
+        d = Path(os.path.expanduser(str(spec['dir'])))
+        port = int(str(spec['port']))
+        model_id = _service_model_id(service_key, service)
+        base = _harness_base_url(service_key, service)
+        name = _localai_harness_name(service_key)
+        proxy = {
+            'mode': 'passthrough',
+            'provider': 'openai',
+            'upstream_url': base.rstrip('/') + '/chat/completions',
+            'upstream_model': model_id,
+            'request_timeout_seconds': 600,
+        }
+        # Upstream key via file, not inline: the plaintext proxy.api_key is a
+        # newer additive field that older LocalAI builds silently ignore (the
+        # request then reaches the upstream unauthenticated — verified live).
+        # api_key_file is read at backend load and works regardless of whether
+        # LocalAI was already running.
+        if service.get('api_key'):
+            keys = d / '.manager-keys'
+            keys.mkdir(parents=True, exist_ok=True)
+            kf = keys / f'{name}.key'
+            kf.write_text(service['api_key'])
+            os.chmod(kf, 0o600)
+            proxy['api_key_file'] = str(kf)
+        conf = {'name': name, 'backend': 'cloud-proxy', 'proxy': proxy,
+                # Without declared use cases the 5.x chat app keeps the model
+                # out of its picker ("No chat model", verified live): the
+                # capabilities endpoint only reports backend-inferred flags,
+                # and cloud-proxy infers none. known_usecases is authoritative.
+                'known_usecases': ['chat', 'llm'],
+                'features': {'functions': True},
+                # Trusted local upstream — keep the PII scrubber off so the
+                # chat is byte-identical to talking to the engine directly.
+                'pii': {'enabled': False}}
+        if model_id:
+            conf['parameters'] = {'model': model_id}
+        # Same OpenViking long-term memory the agent harnesses get, attached
+        # per-model so LocalAI's own chats and agents gain find/read/remember.
+        ov = _ov_mcp_for_localai()
+        if ov:
+            conf['mcp'] = ov
+            # Quantized local models often answer MCP calls as raw text
+            # instead of a structured tool call; forcing a reasoning step
+            # before tool selection makes them comply (verified live).
+            conf['agent'] = {'max_iterations': 8, 'force_reasoning_tool': True}
+        import yaml
+        models = d / 'models'
+        models.mkdir(parents=True, exist_ok=True)
+        yf = models / f'{name}.yaml'
+        yf.write_text(yaml.safe_dump(conf))
+        if ov:
+            # the OV token lives in this file now
+            os.chmod(yf, 0o600)
+        if not _port_listening(port):
+            env = dict(os.environ)
+            env['LOCALAI_MODULES'] = 'all'  # same shape as the media-card launch
+            subprocess.Popen([str(d / 'local-ai'), '--address', f'127.0.0.1:{port}'],
+                             cwd=str(d), env=env, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60):
+            if _port_listening(port):
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(f'LocalAI did not come up on :{port} — check its engine card Logs.')
+        # cloud-proxy ships as a LocalAI gallery backend: install it once on
+        # first use (the same call the Backends page makes). A fresh backend
+        # loads on demand per model — no engine restart needed.
+        if not (d / 'backends' / 'cloud-proxy').exists():
+            try:
+                import requests
+                r = requests.post(f'http://127.0.0.1:{port}/backends/library/install',
+                                  json={'sourceId': 'official-backends',
+                                        'name': 'cloud-proxy', 'version': 'latest'},
+                                  timeout=15)
+                job = (r.json() or {}).get('status_url')
+                for _ in range(60):
+                    j = (requests.get(job, timeout=10).json() or {}) if job else {}
+                    if j.get('processed') or j.get('phase') == 'done':
+                        break
+                    time.sleep(2)
+            except Exception:
+                pass  # the chat then reports "backend not installed"; a re-click retries
+        # Chats take MCP tools from the instance connector registry, not the
+        # model yaml: seed the OpenViking connector so every LocalAI chat has
+        # viking memory (idempotent, best-effort).
+        _seed_localai_ov_connectors(port)
+        return f'http://127.0.0.1:{port}'
     raise RuntimeError(f'unknown chat harness: {kind}')
 
 
@@ -3966,7 +4332,7 @@ def get_hermes_webapp_link():
     manager UI can open it in a new tab and sign that browser in.
 
     The Webapp authenticates each browser with a one-use launch ticket
-    (``/webapp/launch#ticket=*** valid ~60s), minted by the running gateway. A
+    (``/webapp/launch#ticket=<onetime> valid ~60s), minted by the running gateway. A
     plain new tab at the base URL has no session token and shows "Sign in to
     Hermes". We ask ``hermes webapp`` for a fresh link and hand it back; the
     button opens it immediately (well inside the 60s window).
@@ -3981,6 +4347,49 @@ def get_hermes_webapp_link():
     """
     profile = request.args.get('profile', '')
     service_key = request.args.get('service', '')
+    cloud_id = request.args.get('cloud', '')
+    if cloud_id:
+        # Cloud card chat button: a full Hermes session against a saved cloud
+        # endpoint. Same profile machinery as the service cards, but bound to
+        # the provider's own URL — there is no local engine to pre-flight, so
+        # the pre-flight is the provider probe itself (/v1/models).
+        ep = _cloud_load().get(cloud_id)
+        if ep is None:
+            return jsonify({'success': False,
+                            'message': f'Unknown cloud endpoint: {cloud_id}'}), 400
+        probe = _cloud_probe(cloud_id)
+        model = (request.args.get('model') or '').strip()[:160] or (ep.get('model') or '')
+        if not model and probe and probe.get('models'):
+            model = probe['models'][0]
+        harness = (ep.get('chat_harness') or 'hermes')
+        if not request.args.get('force'):
+            if probe and not probe['ok']:
+                return jsonify({'success': False, 'message':
+                                f'The cloud endpoint probe failed ({probe.get("error") or "unreachable"}) — a '
+                                f'chat tab on it would only ever time out. force=1 opens anyway.'}), 503
+            if harness == 'hermes' and not model:
+                return jsonify({'success': False, 'message':
+                                'No model selected and the endpoint lists none — pick one on the card '
+                                'first (force=1 to open anyway).'}), 503
+        if harness != 'hermes':
+            # The card picked an experimental frontend — same _start_harness
+            # path the service Chat buttons use, with a pseudo-service whose
+            # chat_base_url is the provider's own URL (no local engine).
+            try:
+                url = _start_harness(harness, f'cloud-{cloud_id}', {
+                    'name': ep.get('name') or 'Cloud',
+                    'api_key': ep.get('api_key') or '',
+                    'model': model,
+                    'chat_base_url': ep.get('base_url') or '',
+                })
+            except Exception as e:
+                return jsonify({'success': False, 'message': str(e)}), 500
+            return jsonify({'success': True, 'url': url, 'harness': harness})
+        try:
+            profile = _ensure_cloud_hermes_profile(cloud_id, ep, model)
+        except Exception as e:
+            return jsonify({'success': False,
+                            'message': f'Could not prepare the chat profile: {e}'}), 500
     if service_key:
         service = SERVICES.get(service_key)
         if service is None:
@@ -3989,39 +4398,58 @@ def get_hermes_webapp_link():
         # OpenClaw/OpenHands) instead of Hermes — the Chat button then opens
         # that harness's own web UI instead of a Hermes webapp tab.
         harness = (service.get('chat_harness') or 'hermes')
-        if harness != 'hermes':
+        if harness == 'litellm':
+            # Chat THROUGH the LiteLLM gateway: the local model first, cloud
+            # endpoints as fallback, plus the gateway's wire translations.
+            ok, msg = _litellm_ensure_running()
+            if not ok:
+                return jsonify({'success': False, 'message': msg}), 503
+            eport = int(service.get('default_params', {}).get('port')
+                        or service.get('port') or 0)
+            if eport and not _port_listening(eport) and not request.args.get('force'):
+                return jsonify({'success': False, 'message':
+                                f'Nothing is listening on port {eport} — start this service first '
+                                '(its gateway route only exists while it runs; the chat would '
+                                'silently fall back to Cloud).'}), 503
+            try:
+                profile = _point_hermes_profile_at_gateway(service_key, service)
+            except Exception as e:
+                return jsonify({'success': False,
+                                'message': f'Could not bind the chat profile to the gateway: {e}'}), 500
+        elif harness != 'hermes':
             try:
                 url = _start_harness(harness, service_key, service)
             except Exception as e:
                 return jsonify({'success': False, 'message': str(e)}), 500
             return jsonify({'success': True, 'url': url, 'harness': harness})
-        try:
-            if service_key.startswith('strata_'):
-                profile = _ensure_strata_hermes_profile(service_key, service)
-            else:
-                profile = _ensure_hermes_profile(service_key, service)
-        except Exception as e:
-            return jsonify({'success': False, 'message': f'Could not prepare the chat profile: {e}'}), 500
-        # A Hermes tab pointed at a server with nothing behind it reproduces
-        # exactly the Dec 7 symptom: the card looks fine, the tab opens, and the
-        # reply never arrives (no error, just silence). Pre-flight the engine so
-        # the UI can say why instead: the engine port must be listening AND must
-        # report at least one loaded model. ?force=1 opens the tab anyway
-        # (history browsing), and an unknown model count (auth-only engines such
-        # as the Strata desktop app) is never treated as a failure.
-        if not request.args.get('force'):
-            eport = int(service.get('default_params', {}).get('port')
-                        or service.get('port') or 0)
-            if eport and not _port_listening(eport):
-                return jsonify({'success': False, 'chat_profile': profile,
-                                'message': f'Nothing is listening on port {eport} — start this '
-                                           f'service before opening a chat (force=1 to open anyway).'}), 503
-            served = _engine_model_count(eport, service.get('api_key', '')) if eport else None
-            if served == 0:
-                return jsonify({'success': False, 'chat_profile': profile,
-                                'message': f'The engine on port {eport} is up but has NO model '
-                                           f'loaded, so a chat here can never answer. Open the card '
-                                           f'log and reload the model (force=1 to open anyway).'}), 503
+        else:
+            try:
+                if service_key.startswith('strata_'):
+                    profile = _ensure_strata_hermes_profile(service_key, service)
+                else:
+                    profile = _ensure_hermes_profile(service_key, service)
+            except Exception as e:
+                return jsonify({'success': False, 'message': f'Could not prepare the chat profile: {e}'}), 500
+            # A Hermes tab pointed at a server with nothing behind it reproduces
+            # exactly the Dec 7 symptom: the card looks fine, the tab opens, and the
+            # reply never arrives (no error, just silence). Pre-flight the engine so
+            # the UI can say why instead: the engine port must be listening AND must
+            # report at least one loaded model. ?force=1 opens the tab anyway
+            # (history browsing), and an unknown model count (auth-only engines such
+            # as the Strata desktop app) is never treated as a failure.
+            if not request.args.get('force'):
+                eport = int(service.get('default_params', {}).get('port')
+                            or service.get('port') or 0)
+                if eport and not _port_listening(eport):
+                    return jsonify({'success': False, 'chat_profile': profile,
+                                    'message': f'Nothing is listening on port {eport} — start this '
+                                               f'service before opening a chat (force=1 to open anyway).'}), 503
+                served = _engine_model_count(eport, service.get('api_key', '')) if eport else None
+                if served == 0:
+                    return jsonify({'success': False, 'chat_profile': profile,
+                                    'message': f'The engine on port {eport} is up but has NO model '
+                                               f'loaded, so a chat here can never answer. Open the card '
+                                               f'log and reload the model (force=1 to open anyway).'}), 503
     try:
         env = os.environ.copy()
         env['PATH'] = env.get('PATH', '') + os.pathsep + os.path.expanduser('~/.hermes/hermes-agent/.hermes/bin')
@@ -4068,6 +4496,1311 @@ def restart_manager():
         return jsonify({'success': True, 'message': 'Manager backend restarting. The UI will reconnect in a few seconds.'})
     except Exception as e:
         return jsonify({'success': False, 'message': f'Failed to restart manager: {e}'}), 500
+
+
+# --- Whole-stack backup / restore ---
+# The stack's mutable state is: config JSON files (not the backups dir itself,
+# not the media-thumbs cache) + the loader-generated per-service scripts + the
+# pinned VERSION file. Models, backends and venvs are deliberately NOT in a
+# snapshot — they are re-installable from the installer cards, and including
+# them would make backups gigabytes. A snapshot is the restore point for
+# config-level accidents (bad services.json edit, wiped config, moving the
+# Manager's settings to a machine that already has the backends installed).
+import tarfile
+import tempfile
+import io
+
+BOOT_TIME = time.time()
+BACKUP_DIR = Path(__file__).resolve().parent / 'config' / 'backups'
+BACKUP_KEEP_AUTO = 14           # rolling auto snapshots kept on disk
+BACKUP_MAX_AGE_S = 24 * 3600    # a snapshot fresher than this counts as "recent"
+
+def _backup_targets():
+    """Every file a stack snapshot covers, as absolute paths."""
+    root = Path(__file__).resolve().parent
+    files = [p for p in sorted((root / 'config').glob('*.json'))
+             if p.name != 'shim_test_config.json']
+    gen = root / 'scripts' / 'generated'
+    if gen.is_dir():
+        files += [p for p in sorted(gen.iterdir()) if p.is_file()]
+    ver = root / 'VERSION'
+    if ver.exists():
+        files.append(ver)
+    return files
+
+def _backup_manifest(tag, names):
+    host = os.uname().nodename if hasattr(os, 'uname') else ''
+    return json.dumps({'created': datetime.now().isoformat(timespec='seconds'),
+                       'tag': tag, 'host': host,
+                       'version': _manager_version(), 'files': names},
+                      indent=1).encode()
+
+def make_stack_backup(tag='manual'):
+    """Tar+gzip the stack's state into config/backups/. Returns the archive path."""
+    root = Path(__file__).resolve().parent
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime('%Y%m%dT%H%M%S')
+    out = BACKUP_DIR / f'stack-{ts}-{tag}.tar.gz'
+    n = 2
+    while out.exists():  # two snapshots in one clock second must not clobber
+        out = BACKUP_DIR / f'stack-{ts}-{tag}-{n}.tar.gz'
+        n += 1
+    names = [str(p.relative_to(root)) for p in _backup_targets()]
+    with tarfile.open(out, 'w:gz') as tf:
+        for p in _backup_targets():
+            # Read bytes into memory first: the totals/power pollers rewrite
+            # these files every few seconds, and a file that changes size
+            # mid-add aborts the whole tar. Bytes also guarantee a consistent
+            # snapshot of each file.
+            arc = str(p.relative_to(root))
+            data = p.read_bytes()
+            info = tarfile.TarInfo(arc)
+            info.size = len(data)
+            info.mtime = int(p.stat().st_mtime)
+            tf.addfile(info, io.BytesIO(data))
+        mdata = _backup_manifest(tag, names)
+        info = tarfile.TarInfo('manifest.json')
+        info.size = len(mdata)
+        tf.addfile(info, io.BytesIO(mdata))
+        return out
+
+def _prune_stack_backups():
+    """Keep only the newest BACKUP_KEEP_AUTO auto snapshots (manual ones are
+    the user's artifacts and never auto-pruned)."""
+    autos = sorted(BACKUP_DIR.glob('stack-*-auto.tar.gz'))
+    for old in autos[:-BACKUP_KEEP_AUTO]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    for old in sorted(BACKUP_DIR.glob('stack-*-pre-update.tar.gz'))[:-5]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+def _maybe_auto_backup():
+    """Rolling safety net: one snapshot per day on rotation (keep 14)."""
+    try:
+        if BACKUP_DIR.is_dir():
+            fresh = [p for p in BACKUP_DIR.glob('stack-*.tar.gz')
+                     if time.time() - p.stat().st_mtime < BACKUP_MAX_AGE_S]
+            if fresh:
+                return
+        make_stack_backup('auto')
+        _prune_stack_backups()
+    except Exception as e:
+        # Never fatal, but never invisible either — lands in the manager journal.
+        print(f"stack auto-backup failed: {e}", flush=True)
+
+@app.route('/api/backup')
+def download_stack_backup():
+    """Fresh whole-stack snapshot, served as a file download."""
+    try:
+        out = make_stack_backup('manual')
+        return send_file(out, as_attachment=True, download_name=out.name)
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+@app.route('/api/backups')
+def list_stack_backups():
+    items = []
+    if BACKUP_DIR.is_dir():
+        for p in sorted(BACKUP_DIR.glob('stack-*.tar.gz'), reverse=True):
+            st = p.stat()
+            items.append({'name': p.name, 'size': st.st_size,
+                          'created': int(st.st_mtime)})
+    return jsonify({'success': True, 'backups': items})
+
+# Restore only ever accepts paths a snapshot itself produces; anything else in
+# an archive (symlinks, ../ tricks, absolute paths) rejects the whole restore.
+def _check_backup_members(tf):
+    for m in tf.getmembers():
+        if m.isdir():
+            continue
+        n = m.name
+        # Symlinks/hardlinks have no place in a snapshot and would make
+        # filter='data' abort mid-extraction (partial restore) — reject the
+        # whole archive up front instead.
+        if m.issym() or m.islnk():
+            return False, m.name
+        if n in ('manifest.json', 'VERSION') or n.startswith('config/'):
+            if '..' not in n.split('/'):
+                continue
+        if n.startswith('scripts/generated/') and '..' not in n.split('/'):
+            continue
+        return False, n
+    return True, ''
+
+@app.route('/api/backup/restore', methods=['POST'])
+def restore_stack_backup():
+    """Restore config + generated scripts from a stack archive — either an
+    uploaded file (multipart 'file') or a saved snapshot ({'name': ...}).
+
+    The current state is snapshotted first (tag 'pre-restore') so a bad
+    restore is itself undoable. services.json in the archive must parse before
+    anything is touched. The backend restarts right after responding so the
+    restored services.json takes effect (it is read only at import).
+    """
+    root = Path(__file__).resolve().parent
+    tmp = None
+    try:
+        f = request.files.get('file')
+        if f:
+            fd, tmp = tempfile.mkstemp(suffix='.tar.gz')
+            os.close(fd)
+            f.save(tmp)
+            src = Path(tmp)
+        else:
+            name = (request.get_json(silent=True) or {}).get('name', '')
+            src = (BACKUP_DIR / name).resolve()
+            if not name.startswith('stack-') or src.parent != BACKUP_DIR.resolve() or not src.is_file():
+                return jsonify({'success': False, 'message': 'No such snapshot.'}), 404
+        with tarfile.open(src, 'r:gz') as tf:
+            ok, bad = _check_backup_members(tf)
+            if not ok:
+                return jsonify({'success': False,
+                                'message': f'Archive contains unexpected path: {bad}'}), 400
+            try:
+                with tf.extractfile('config/services.json') as fh:
+                    json.load(fh)
+            except KeyError:
+                return jsonify({'success': False,
+                                'message': 'Archive has no config/services.json.'}), 400
+            except ValueError:
+                return jsonify({'success': False,
+                                'message': 'Archive services.json is not valid JSON.'}), 400
+            guard = make_stack_backup('pre-restore')
+            # filter='data' blocks traversal/absolute-path members as a second
+            # net on top of _check_backup_members. The manifest is metadata,
+            # not stack state — extract the rest, keep the repo root clean.
+            members = [m for m in tf.getmembers() if m.name != 'manifest.json']
+            tf.extractall(str(root), members=members, filter='data')
+        def _restart_after_restore():
+            time.sleep(1.0)
+            subprocess.Popen(['systemctl', '--user', 'restart', 'vllm-manager-backend'],
+                             start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        threading.Thread(target=_restart_after_restore, daemon=True,
+                         name='restore-restart').start()
+        return jsonify({'success': True, 'guard': guard.name,
+                        'message': 'Stack restored. Manager backend restarting to apply it.'})
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+# ------------------------------------------------------- Watchdog & alerts
+# One background supervisor for the managed services. Three jobs:
+#   1. Crash recovery — a service that was running and died without anyone
+#      pressing Stop gets restarted through the normal start path (same
+#      guards, saved params), with capped backoff; after too many tries it
+#      gives up and says so instead of thrashing the GPU.
+#   2. Alerts — crash / out-of-memory / low-disk notes pushed to a webhook:
+#      an ntfy topic, a Slack or Discord hook, or any URL that takes a POST.
+#      No configuration = silent; the recovery still runs.
+#   3. Log janitor — service logs grow unbounded while a service stays up;
+#      oversized logs are capped in place, newest tail kept.
+# Everything here is best-effort and in-memory: a manager restart forgets
+# restart counters on purpose (a fresh start is a fresh slate).
+
+WATCHDOG = {}                       # key -> supervisor state (see _watchdog_tick)
+WATCHDOG_LOCK = threading.Lock()
+ALERTS_FILE = Path(__file__).resolve().parent / 'config' / 'alerts.json'
+ALERT_HISTORY = deque(maxlen=30)    # last alerts raised (shown in the UI)
+ALERT_COOLDOWN = {}                 # tag -> last ts, stops alert spam
+RESTART_WINDOW_S = 1800             # restart counting window (30 min)
+RESTART_MAX = 5                     # auto-restarts per window, then give up
+LOG_MAX_BYTES = 12 * 1024 * 1024    # rotate a log once it passes this...
+LOG_KEEP_BYTES = 6 * 1024 * 1024    # ...keeping the newest half
+
+OOM_PATTERNS = ('out of memory', 'outofmemory', 'oom killer', 'killed process',
+                'cuda out of memory', 'hip out of memory', 'not enough space on card',
+                'std::bad_alloc', 'cannot allocate')
+
+
+def _alerts_cfg():
+    try:
+        cfg = json.loads(ALERTS_FILE.read_text())
+    except Exception:
+        cfg = {}
+    return {'enabled': bool(cfg.get('enabled')),
+            'webhook_url': (cfg.get('webhook_url') or '').strip(),
+            'disk_min_gb': float(cfg.get('disk_min_gb') or 10)}
+
+
+def _send_alert(tag, title, body):
+    """Best-effort notification. Same tag = 60 s cooldown so one flapping
+    service cannot spam a phone. History keeps the last alerts even when no
+    webhook is configured (so the UI dialog can show them)."""
+    cfg = _alerts_cfg()
+    now = time.time()
+    with WATCHDOG_LOCK:
+        if now - ALERT_COOLDOWN.get(tag, 0) < 60:
+            return False
+        ALERT_COOLDOWN[tag] = now
+        ALERT_HISTORY.appendleft({'ts': int(now), 'title': title, 'body': body})
+    if not cfg['enabled'] or not cfg['webhook_url']:
+        return False
+    text = f'LLM-Manager: {title} — {body}'
+    url = cfg['webhook_url']
+    try:
+        if 'hooks.slack.com' in url:
+            payload, ctype = json.dumps({'text': text}), 'application/json'
+        elif 'discord.com/api/webhooks' in url:
+            payload, ctype = json.dumps({'content': text}), 'application/json'
+        else:  # ntfy topics and most DIY hooks take a plain-text POST body
+            payload, ctype = text, 'text/plain'
+        req = urllib.request.Request(url, data=payload.encode(),
+                                     headers={'Content-Type': ctype})
+        urllib.request.urlopen(req, timeout=8)
+        return True
+    except Exception as e:
+        print(f'alert webhook failed: {e}', flush=True)
+        return False
+
+
+def _log_cause(service_key):
+    """Last-ditch forensics from the service's own log tail: classify the
+    likely death and grab the last readable line for the notification."""
+    try:
+        svc = SERVICES.get(service_key) or {}
+        log = _resolve_log_file(svc)
+        if not log or not os.path.exists(log):
+            return 'exited (no log)', ''
+        with open(log, 'rb') as f:
+            f.seek(max(0, os.path.getsize(log) - 65536))
+            tail = f.read().decode('utf-8', 'replace')
+        low = tail.lower()
+        cause = 'out-of-memory' if any(p in low for p in OOM_PATTERNS) else 'exited'
+        errline = ''
+        for line in reversed(tail.strip().splitlines()):
+            line = line.strip()
+            if line and len(line) < 300:
+                errline = line
+                break
+        return cause, errline
+    except Exception:
+        return 'exited', ''
+
+
+def _rotate_log_tail(path):
+    """Cap an actively-appended log IN PLACE: newest LOG_KEEP_BYTES kept with
+    a dropped-bytes marker. The service holds the fd open, so this is a
+    copytruncate — the file goes sparse, which costs no real disk."""
+    try:
+        size = os.path.getsize(path)
+        if size <= LOG_MAX_BYTES:
+            return 0
+        with open(path, 'rb+') as f:
+            f.seek(size - LOG_KEEP_BYTES)
+            tail = f.read()
+            nl = tail.find(b'\n')
+            if 0 <= nl < 400:      # don't start the kept region mid-line
+                tail = tail[nl + 1:]
+            marker = ('\n[... log rotated: %d older bytes dropped ...]\n'
+                      % (size - len(tail))).encode()
+            f.seek(0)
+            f.write(marker + tail)
+            f.truncate(len(marker) + len(tail))
+        return size
+    except OSError:
+        return 0
+
+
+def _log_janitor_scan():
+    import glob as _glob
+    n = 0
+    pats = [os.path.expanduser('~/logs/*.log'),
+            os.path.expanduser('~/.lmstudio/server-logs/*/*.log')]
+    for pat in pats:
+        for p in _glob.glob(pat):
+            try:
+                # st_blocks = real blocks on disk — immune to the sparseness
+                # a previous copytruncate leaves behind.
+                if os.stat(p).st_blocks * 512 > LOG_MAX_BYTES and _rotate_log_tail(p):
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
+def _watchdog_restart(key, name, attempt):
+    """Restart through the normal /api start path — same guards, same saved
+    params as pressing Start on the card. Loopback call, so loopback exemption
+    applies exactly like a CLI/script caller."""
+    port = int(os.environ.get('PORT', '9000'))
+    ok = False
+    try:
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/api/service/{key}/start',
+            data=b'{}', method='POST',
+            headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            ok = bool(json.loads(r.read()).get('success'))
+    except Exception as e:
+        print(f'watchdog restart failed for {key}: {e}', flush=True)
+    print(f'watchdog: {name} auto-restart attempt {attempt}: '
+          f'{"ok" if ok else "FAILED"}', flush=True)
+    if not ok:
+        _send_alert(f'restart-{key}', f'{name}: auto-restart failed',
+                    'the service is down — open its log to see why.')
+
+
+def _watchdog_tick(janitor_due):
+    now = time.time()
+    # Low disk: model downloads and logs fail silently until it is too late.
+    cfg = _alerts_cfg()
+    try:
+        free_gb = shutil.disk_usage(os.path.expanduser('~')).free / 1e9
+        if free_gb < cfg['disk_min_gb']:
+            _send_alert('disk', 'Low disk space',
+                        f'only {free_gb:.0f} GB free at home — model downloads '
+                        'and logs will start failing.')
+    except OSError:
+        pass
+    for key in list(SERVICES.keys()):
+        try:
+            running = check_service_status(key, force=True)['status'] == 'running'
+        except Exception:
+            continue
+        w = WATCHDOG.setdefault(key, {
+            'prev_running': running, 'stop_ts': 0.0,
+            'restarts': deque(maxlen=RESTART_MAX + 2),
+            'gaveup': False, 'wd_restarted': False, 'last_cause': ''})
+        # A user Stop is still settling (engines take minutes to release):
+        # don't mistake the dying process for a crash.
+        if w['stop_ts'] and now - w['stop_ts'] < 120:
+            w['prev_running'] = running
+            continue
+        if running:
+            if w['wd_restarted']:
+                # It came up because WE restarted it: a service that runs for
+                # a few seconds and dies again is still crash-looping, so the
+                # restart counter is kept, not cleared.
+                w['wd_restarted'] = False
+            elif w['gaveup']:
+                w['gaveup'] = False          # user resurrected it manually
+                w['restarts'].clear()        # -> fresh slate for the counters
+            w['prev_running'] = True
+            continue
+        if not w['prev_running']:
+            continue                          # was and still is stopped
+        # A running service died without a Stop: crash.
+        cause, errline = _log_cause(key)
+        w['last_cause'] = cause
+        name = (SERVICES.get(key) or {}).get('name') or key
+        svc = SERVICES.get(key) or {}
+        extra = f' Last log line: {errline}' if errline else ''
+        if svc.get('restart_on_crash', True):
+            w['restarts'] = deque((t for t in w['restarts'] if now - t < RESTART_WINDOW_S),
+                                  maxlen=RESTART_MAX + 2)
+            if len(w['restarts']) < RESTART_MAX:
+                w['restarts'].append(now)
+                w['wd_restarted'] = True
+                attempt = len(w['restarts'])
+                print(f'watchdog: {name} crashed ({cause}) — auto-restart '
+                      f'{attempt}/{RESTART_MAX}', flush=True)
+                _send_alert(f'crash-{key}', f'{name} crashed',
+                            f'{cause} — auto-restarting (attempt {attempt}/{RESTART_MAX}).{extra}')
+                threading.Thread(target=_watchdog_restart,
+                                 args=(key, name, attempt),
+                                 daemon=True, name=f'wd-restart-{key}').start()
+            elif not w['gaveup']:
+                w['gaveup'] = True
+                _send_alert(f'gaveup-{key}', f'{name} keeps crashing',
+                            f'gave up after {RESTART_MAX} restarts in 30 min '
+                            f'({cause}) — check its log.{extra}')
+        else:
+            _send_alert(f'stopped-{key}', f'{name} stopped unexpectedly',
+                        f'{cause} (auto-restart is off for this card).{extra}')
+        w['prev_running'] = running
+    if janitor_due:
+        n = _log_janitor_scan()
+        if n:
+            print(f'watchdog: rotated {n} oversized log(s)', flush=True)
+
+
+def _watchdog_loop():
+    time.sleep(25)   # let boot settle before supervising anything
+    tick = 0
+    while True:
+        try:
+            # Janitor rides along every 60 ticks (~15 min), no second thread.
+            _watchdog_tick(janitor_due=(tick % 60 == 0))
+        except Exception as e:
+            print(f'watchdog tick failed: {e}', flush=True)
+        tick += 1
+        time.sleep(15)
+
+
+def _watchdog_view(key):
+    """Per-card crash-supervisor snapshot for the UI (None until first tick)."""
+    w = WATCHDOG.get(key)
+    if not w:
+        return None
+    now = time.time()
+    return {'restarts': sum(1 for t in w['restarts'] if now - t < RESTART_WINDOW_S),
+            'gaveup': w['gaveup'], 'last_cause': w['last_cause'],
+            'restart_on_crash': bool((SERVICES.get(key) or {}).get('restart_on_crash', True))}
+
+
+@app.route('/api/alerts')
+def get_alerts():
+    with WATCHDOG_LOCK:
+        hist = list(ALERT_HISTORY)
+    return jsonify({'success': True, 'config': _alerts_cfg(), 'history': hist})
+
+
+@app.route('/api/alerts', methods=['POST'])
+def set_alerts():
+    data = request.get_json(silent=True) or {}
+    cfg = _alerts_cfg()
+    if 'enabled' in data:
+        cfg['enabled'] = bool(data['enabled'])
+    if 'webhook_url' in data:
+        cfg['webhook_url'] = str(data['webhook_url']).strip()
+    if 'disk_min_gb' in data:
+        try:
+            cfg['disk_min_gb'] = max(1.0, min(500.0, float(data['disk_min_gb'])))
+        except (TypeError, ValueError):
+            pass
+    if cfg['webhook_url'] and not cfg['webhook_url'].lower().startswith('http'):
+        return jsonify({'success': False,
+                        'message': 'webhook_url must start with http:// or https://'}), 400
+    try:
+        ALERTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ALERTS_FILE.write_text(json.dumps(cfg, indent=2) + '\n')
+    except OSError as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+    test_sent = False
+    if data.get('test'):
+        test_sent = _send_alert('test', 'Test alert',
+                                'the alert path works — this is LLM-Manager.')
+    return jsonify({'success': True, 'config': cfg, 'test_sent': test_sent})
+
+
+# ---------------------------------------------------------------------------
+# Cloud endpoints (0.5.382) — the Cloud card's backend. A provider is just
+# {name, base_url (OpenAI-compatible), api_key, default model}; there is NO
+# local process, so nothing here touches SERVICES, start/stop scripts, the
+# watchdog or the GPU budget. Endpoints live in config/cloud.json (gitignored
+# — it stores API keys) and chat is PROXIED through the backend: the browser
+# never sees the key and provider CORS never applies. The global _security_gate
+# already covers these routes (loopback-or-token, Origin/CSRF walls).
+# ---------------------------------------------------------------------------
+CLOUD_FILE = Path(__file__).resolve().parent / 'config' / 'cloud.json'
+CLOUD_MAX_ENDPOINTS = 12
+_CLOUD_PROBE_CACHE = {}    # eid -> (monotonic_ts, probe dict)
+_CLOUD_PROBE_RUNNING = set()  # eids with a probe thread still in flight
+CLOUD_PROBE_TIMEOUT = 8.0  # hard ceiling on a probe, DNS included (see _cloud_probe)
+
+# Known OpenAI-compatible cloud providers. A preset means "paste a key and go"
+# — the model list ALWAYS comes from the live probe (GET base/v1/models),
+# never from a static table, so presets can never go stale. key_page is the
+# URL the UI links for minting a key. Every entry must actually serve
+# /chat/completions and /models under base_url (Anthropic's OpenAI-compat
+# surface qualifies). Extend freely.
+CLOUD_PROVIDERS = [
+    {'id': 'google',     'label': 'Google Gemini',
+     'base_url': 'https://generativelanguage.googleapis.com/v1beta/openai/v1',
+     'key_page': 'https://aistudio.google.com/api-keys'},
+    {'id': 'openai',     'label': 'OpenAI',
+     'base_url': 'https://api.openai.com/v1',
+     'key_page': 'https://platform.openai.com/api-keys'},
+    {'id': 'anthropic',  'label': 'Anthropic (Claude)',
+     'base_url': 'https://api.anthropic.com/v1',
+     'key_page': 'https://console.anthropic.com/settings/keys'},
+    {'id': 'deepseek',   'label': 'DeepSeek',
+     'base_url': 'https://api.deepseek.com/v1',
+     'key_page': 'https://platform.deepseek.com/api_keys'},
+    {'id': 'xai',        'label': 'xAI (Grok)',
+     'base_url': 'https://api.x.ai/v1',
+     'key_page': 'https://console.x.ai'},
+    {'id': 'mistral',    'label': 'Mistral',
+     'base_url': 'https://api.mistral.ai/v1',
+     'key_page': 'https://console.mistral.ai'},
+    {'id': 'groq',       'label': 'Groq',
+     'base_url': 'https://api.groq.com/openai/v1',
+     'key_page': 'https://console.groq.com/keys'},
+    {'id': 'cerebras',   'label': 'Cerebras',
+     'base_url': 'https://api.cerebras.ai/v1',
+     'key_page': 'https://cloud.cerebras.ai'},
+    {'id': 'openrouter', 'label': 'OpenRouter',
+     'base_url': 'https://openrouter.ai/api/v1',
+     'key_page': 'https://openrouter.ai/keys'},
+    {'id': 'together',   'label': 'Together',
+     'base_url': 'https://api.together.xyz/v1',
+     'key_page': 'https://api.together.xyz/settings/api-keys'},
+]
+
+
+def _cloud_provider_for(base_url):
+    host = (base_url or '').split('//')[-1].split('/')[0].lower()
+    for p in CLOUD_PROVIDERS:
+        if host == p['base_url'].split('//')[-1].split('/')[0].lower():
+            return p['id']
+    return 'custom'
+
+
+def _cloud_load():
+    try:
+        raw = json.loads(CLOUD_FILE.read_text())
+    except Exception:
+        raw = {}
+    return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def _cloud_save(endpoints):
+    CLOUD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CLOUD_FILE.write_text(json.dumps(endpoints, indent=2) + '\n')
+
+
+def _cloud_norm_base(url):
+    """Normalize to an OpenAI-compatible base ending in /v1."""
+    u = (url or '').strip().rstrip('/')
+    if not u.endswith('/v1'):
+        u += '/v1'
+    return u
+
+
+# ---------------------------------------------------------------------------
+# LiteLLM gateway (media backend 'litellm', :4000). The Manager generates its
+# routing table from its own state: every RUNNING service becomes a model
+# 'svc-<key>' (probed live at /v1/models for the exact served id) and every
+# saved Cloud endpoint becomes 'cloud-<eid>', wired as the fallback chain for
+# each local route — chat stays on the GPU and only pays cloud APIs when the
+# local model fails. Regenerated before every start and via
+# POST /api/litellm/router. The file embeds cloud keys, so it is written 0600,
+# and a generated master key (~/litellm/manager.key) keeps the proxy from
+# being an open relay for every API key it fronts.
+# ---------------------------------------------------------------------------
+
+_LITELLM_MODEL_PREFIX = {'anthropic': 'anthropic'}
+
+
+def _litellm_master_key(d):
+    kf = d / 'manager.key'
+    try:
+        if kf.exists():
+            k = (kf.read_text() or '').strip()
+            if k:
+                return k
+    except OSError:
+        pass
+    import secrets
+    k = 'sk-mgr-' + secrets.token_hex(16)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        kf.write_text(k)
+        kf.chmod(0o600)
+    except OSError:
+        pass  # unwritable dir surfaces later as a failed start
+    return k
+
+
+def _litellm_served_models(port, api_key=''):
+    """Model ids a running OpenAI-compatible engine advertises ([] if none)."""
+    try:
+        headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/v1/models', headers=headers)
+        with urllib.request.urlopen(req, timeout=2.5) as r:
+            data = json.loads(r.read())
+        return [m.get('id') for m in (data or {}).get('data', []) if m.get('id')]
+    except Exception:
+        return []
+
+
+def _litellm_router_config():
+    """(local_entries, cloud_entries) — the gateway's model_list from live
+    Manager state. Two cards serving the same model get distinct svc- names
+    (per-card routing beats implicit load-balancing surprises)."""
+    local, cloud = [], []
+    for key, s in SERVICES.items():
+        try:
+            port = int((s.get('default_params') or {}).get('port') or s.get('port') or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not port or not installer._port_listening(port, ttl=0):
+            continue
+        api_key = s.get('api_key') or ''
+        ids = _litellm_served_models(port, api_key)
+        mid = ids[0] if ids else (s.get('model') or key)
+        local.append({'model_name': f'svc-{key}',
+                      'litellm_params': {'model': f'openai/{mid}',
+                                         'api_base': f'http://127.0.0.1:{port}/v1',
+                                         'api_key': api_key or 'EMPTY'}})
+    for eid, ep in _cloud_load().items():
+        model = (ep.get('model') or '').strip()
+        if not model:
+            continue
+        base = _cloud_norm_base(ep.get('base_url') or '')
+        prefix = _LITELLM_MODEL_PREFIX.get(_cloud_provider_for(base), 'openai')
+        if prefix == 'anthropic' and base.endswith('/v1'):
+            base = base[:-len('/v1')]  # the Anthropic SDK wants the bare host
+        cloud.append({'model_name': f'cloud-{eid}',
+                      'litellm_params': {'model': f'{prefix}/{model}',
+                                         'api_base': base,
+                                         'api_key': ep.get('api_key') or 'EMPTY'}})
+    return local, cloud
+
+
+def _litellm_write_router(d):
+    """Generate <dir>/config.yaml from live state. Returns (summary, error)."""
+    import yaml
+    local, cloud = _litellm_router_config()
+    if not local and not cloud:
+        return None, ('Nothing to route: no service is running and no cloud endpoint '
+                      'is saved. Start a service (or add one in the Cloud card), '
+                      'then start the gateway.')
+    cfg = {'model_list': local + cloud,
+           'litellm_settings': {'drop_params': True},
+           'general_settings': {'master_key': _litellm_master_key(d)}}
+    if local and cloud:
+        cloud_names = [c['model_name'] for c in cloud]
+        cfg['router_settings'] = {'num_retries': 1,
+                                  'fallbacks': [{e['model_name']: cloud_names}
+                                                for e in local]}
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        out = d / 'config.yaml'
+        out.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        out.chmod(0o600)
+    except OSError as e:
+        return None, f'Could not write {d / "config.yaml"}: {e}'
+    return {'local': [e['model_name'] for e in local],
+            'cloud': [c['model_name'] for c in cloud],
+            'fallbacks': bool(local and cloud),
+            'path': str(out)}, None
+
+
+def _litellm_ensure_running():
+    """Regenerate routes and make sure the proxy is listening on its port.
+    Returns (ok, message). Used by the chat-harness flow and the regenerate
+    endpoint — the media Start button keeps its own (GPU-picking) path."""
+    spec = installer.MEDIA_BACKENDS['litellm']
+    port = spec['port']
+    d = Path(os.path.expanduser(spec['dir']))
+    if not installer.detect_media_backend('litellm')['installed']:
+        return False, 'LiteLLM is not installed — install it from the Backend Installers first.'
+    summary, err = _litellm_write_router(d)
+    if err:
+        return False, err
+    if installer._port_listening(port, ttl=0):
+        return True, (f"{len(summary['local'])} local + {len(summary['cloud'])} cloud routes")
+    built = _media_backend_cmd('litellm', d, port)
+    if not built or not built[0]:
+        return False, 'LiteLLM launch command not found.'
+    cmd, cwd, extra_env = built
+    env = dict(os.environ)
+    for var in ('PYTHONPATH', 'VIRTUAL_ENV', 'PYTHONUNBUFFERED'):
+        env.pop(var, None)
+    env.update(extra_env)
+    log_dir = Path.home() / 'logs'
+    log_dir.mkdir(exist_ok=True)
+    try:
+        with open(log_dir / 'litellm.log', 'ab') as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT,
+                                    env=env, cwd=cwd, start_new_session=True)
+    except Exception as e:
+        return False, f'Failed to launch LiteLLM: {e}'
+    installer.LAUNCHED_MEDIA_PIDS['litellm'] = proc.pid
+    installer.MEDIA_RUN_SINCE['litellm'] = time.time()
+    for _ in range(40):
+        if installer._port_listening(port, ttl=0):
+            return True, 'started'
+        if proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    return False, f'LiteLLM proxy did not come up on :{port} — check ~/logs/litellm.log'
+
+
+def _point_hermes_profile_at_gateway(service_key, service):
+    """Bind a Hermes chat profile to the LiteLLM GATEWAY instead of the engine:
+    base_url :4000/v1, model 'svc-<key>', the gateway's master key. That is
+    what gives the chat local-first-with-cloud-fallback routing (and the
+    /v1/messages + /v1/responses translation for other clients). Always a
+    dedicated gw_<service> profile — the user's default/main profile is never
+    silently re-pointed through the gateway."""
+    profile = f'gw_{service_key}'[:60]
+    pdir = Path.home() / '.hermes' / 'profiles' / profile
+    env = _hermes_env()
+    if not (pdir / 'config.yaml').exists():
+        r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
+                           capture_output=True, text=True, timeout=60, env=env)
+        if r.returncode != 0:
+            raise RuntimeError(f'hermes profile create failed: {(r.stdout + r.stderr).strip()[:300]}')
+    spec = installer.MEDIA_BACKENDS['litellm']
+    key = _litellm_master_key(Path(os.path.expanduser(spec['dir'])))
+    settings = [
+        ('model.default', f'svc-{service_key}'),
+        ('model.provider', 'custom'),
+        ('model.base_url', f"http://127.0.0.1:{spec['port']}/v1"),
+        ('model.api_key', '${HERMES_MODEL_API_KEY}'),
+        ('model.context_length', '0'),
+    ]
+    for k, v in settings:
+        subprocess.run(['hermes', '-p', profile, 'config', 'set', k, v],
+                       capture_output=True, text=True, timeout=30, env=env)
+    _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', key)
+    return profile
+
+
+def _cloud_public(eid, ep):
+    """What the UI may see — the API key itself NEVER leaves the backend."""
+    key = ep.get('api_key') or ''
+    return {'id': eid, 'name': ep.get('name', ''), 'base_url': ep.get('base_url', ''),
+            'provider': ep.get('provider') or _cloud_provider_for(ep.get('base_url', '')),
+            'model': ep.get('model', ''), 'has_key': bool(key),
+            'chat_harness': ep.get('chat_harness') or 'hermes',
+            'key_hint': ('…' + key[-4:]) if len(key) > 4 else ('set' if key else '')}
+
+
+# Google's /models returns 60+ entries: TTS, native-audio, image, transcription,
+# embeddings, music, robotics, agent/preview experiments, and dated snapshots
+# from older generations. A chat card only ever calls text chat/completions,
+# so we keep the current-generation chat families and label free vs paid
+# (Google's free tier covers the flash families + aliases and open gemma; pro
+# and the codenamed frontier models are paid). Unknown models default to paid
+# so a free key never gets a "free" badge it can't honor. Non-Google
+# providers are listed verbatim — curation rules here are Google-specific.
+_GOOGLE_BASE_MARK = 'generativelanguage.googleapis.com'
+_GOOGLE_NONCHAT = ('-tts', 'audio', '-image', 'image-', 'transcribe',
+                   'translate', 'embedding', 'lyria', 'robotics', 'genie-',
+                   'antigravity', 'aqa', 'deep-research', 'decision-',
+                   'nano-banana', 'computer-use', '-live', 'live-')
+_GOOGLE_OLD_GEN = ('gemini-1.', 'gemini-2.')  # pre-3.x: previous generation
+_GOOGLE_DATED = re.compile(r'-\d{2}-\d{4}$')  # -04-2026 style snapshot
+# Gemini 4 codenames are paid, except Hydrogen which shipped on the Free tier
+# (Oct 2026). Keep this list in sync with the limits table below.
+_GOOGLE_FREE_EXTRA = ('gemini-4-hydrogen',)
+# Free-tier quotas as (requests per minute, requests per day) — Google sets no
+# hourly cap, only per-minute and per-day. These are the published example
+# Free-tier quotas as of Dec 2026 (scriptbyai.com/gemini-api-free-tier-limits,
+# cross-checked against activepieces.com and Google's own docs which moved the
+# live per-project numbers behind AI Studio). Aliases inherit their current
+# target's quota; 3.5-flash/3.7-flash are deprecated shims onto 3.6/3.8.
+_GOOGLE_FREE_LIMITS = {
+    'models/gemini-3.1-flash-lite': (10, 500),
+    'models/gemini-3.1-flash-lite-preview': (10, 500),
+    'models/gemini-3.5-flash-lite': (10, 500),
+    'models/gemini-flash-lite-latest': (10, 500),
+    'models/gemini-3.5-flash': (5, 20),
+    'models/gemini-3.6-flash': (5, 20),
+    'models/gemini-3.7-flash': (5, 20),
+    'models/gemini-3.8-flash': (5, 20),
+    'models/gemini-flash-latest': (5, 20),
+    'models/gemini-4-hydrogen': (5, 20),
+}
+
+
+_GENERIC_NONCHAT = ('whisper', '-tts', 'tts-', 'embedding', 'moderation',
+                    'dall-e', '-image', 'image-', 'audio', 'transcribe',
+                    'rerank', 'realtime', 'speech', 'ocr')
+
+
+def _cloud_curate_models(provider: str, base_url: str, ids: list):
+    if not provider or provider == 'custom':
+        provider = _cloud_provider_for(base_url)
+    if provider == 'google':
+        kept = []
+        for m in ids:
+            low = m.lower()
+            if any(p in low for p in _GOOGLE_NONCHAT):
+                continue
+            if any(p in low for p in _GOOGLE_OLD_GEN):
+                continue
+            if _GOOGLE_DATED.search(low):
+                continue
+            kept.append(m)
+        tiers = {}
+        limits = {}
+        for m in kept:
+            low = m.lower()
+            free = ('flash-lite' in low or 'gemma' in low
+                    or ('flash' in low and 'pro' not in low and 'omni' not in low)
+                    or any(p in low for p in _GOOGLE_FREE_EXTRA))
+            tiers[m] = 'free' if free else 'paid'
+            if free and m in _GOOGLE_FREE_LIMITS:
+                rpm, rpd = _GOOGLE_FREE_LIMITS[m]
+                limits[m] = {'rpm': rpm, 'rpd': rpd}
+        return kept, tiers, limits
+    # other providers: strip obviously non-chat families from the live list;
+    # tiers only where the provider has an unambiguous convention
+    # (OpenRouter marks no-cost variants with a ':free' suffix)
+    kept = [m for m in ids
+            if not any(p in m.lower() for p in _GENERIC_NONCHAT)]
+    tiers = {}
+    if provider == 'openrouter':
+        tiers = {m: ('free' if m.endswith(':free') else 'paid') for m in kept}
+    return kept, tiers, {}
+
+
+def _cloud_probe(eid, force=False):
+    """Health: GET {base}/models. Cached 10 s so a dashboard poll storm cannot
+    hammer a provider. Returns None for an unknown id.
+
+    NEVER blocks the caller longer than CLOUD_PROBE_TIMEOUT: the request runs
+    on a bounded daemon thread. urlopen's own timeout covers connect + read
+    but NOT the DNS lookup — with the VPN/network not up at boot, resolution
+    alone could pin a web worker far longer, which is what hitched the
+    dashboard at startup. Now a dead network just reports 'timed out'; the
+    Cloud card's Connect button (and the chat-launch pre-flight) retry on
+    demand, and nothing probes on its own anymore."""
+    ep = _cloud_load().get(eid)
+    if ep is None:
+        return None
+    hit = _CLOUD_PROBE_CACHE.get(eid)
+    if not force and hit and time.monotonic() - hit[0] < 10:
+        return hit[1]
+    if eid in _CLOUD_PROBE_RUNNING:
+        # button-mashing must not stack hung probe threads on one provider
+        return hit[1] if hit else {'ok': False, 'models': [], 'latency_ms': None,
+                                   'error': 'probe already running'}
+    out = {'ok': False, 'models': [], 'latency_ms': None, 'error': ''}
+    box = {}
+
+    def _fetch():
+        try:
+            req = urllib.request.Request((ep.get('base_url') or '') + '/models')
+            if ep.get('api_key'):
+                req.add_header('Authorization', 'Bearer ' + ep['api_key'])
+            t0 = time.monotonic()
+            with urllib.request.urlopen(req, timeout=6) as r:
+                data = json.loads(r.read().decode('utf-8', 'replace'))
+            ids = sorted({m.get('id') for m in (data.get('data') or [])
+                          if isinstance(m, dict) and m.get('id')})
+            ids, tiers, limits = _cloud_curate_models(
+                ep.get('provider') or '', ep.get('base_url') or '', ids)
+            box['out'] = dict(out, ok=True, models=ids[:200], model_tiers=tiers,
+                              model_limits=limits,
+                              latency_ms=int((time.monotonic() - t0) * 1000))
+        except urllib.error.HTTPError as e:
+            box['out'] = dict(out, error=f'HTTP {e.code}')
+        except Exception as e:
+            box['out'] = dict(out, error=str(e)[:180])
+
+    _CLOUD_PROBE_RUNNING.add(eid)
+    try:
+        th = threading.Thread(target=_fetch, daemon=True, name=f'cloud-probe-{eid}')
+        th.start()
+        th.join(CLOUD_PROBE_TIMEOUT)
+    finally:
+        _CLOUD_PROBE_RUNNING.discard(eid)
+    if 'out' in box:
+        out = box['out']
+    else:
+        out['error'] = (f'timed out after {CLOUD_PROBE_TIMEOUT:.0f}s — '
+                        'network/DNS unresponsive (VPN not up yet?)')
+    _CLOUD_PROBE_CACHE[eid] = (time.monotonic(), out)
+    return out
+
+
+def _ensure_cloud_hermes_profile(eid, ep, model_id):
+    """Create + configure a Hermes profile bound to a cloud endpoint, so the
+    Cloud card's chat button opens a full Hermes session (tools, memory,
+    sessions) against a provider that has no local process. Mirrors
+    _ensure_hermes_profile, but base_url is the provider's own URL and the API
+    key rides in the profile .env. The profile name is picked once and saved
+    back into cloud.json, so renaming the endpoint can't orphan the chat."""
+    eps = _cloud_load()
+    profile = (ep.get('hermes_profile') or '').strip()
+    if not profile:
+        slug = _profile_slug(ep.get('name') or '') or eid[:8]
+        taken = {(e.get('hermes_profile') or '') for k, e in eps.items() if k != eid}
+        profile = f'cloud-{slug}-{eid[:6]}' if f'cloud-{slug}' in taken else f'cloud-{slug}'
+    pdir = Path.home() / '.hermes' / 'profiles' / profile
+    env = _hermes_env()
+    if not (pdir / 'config.yaml').exists():
+        r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
+                           capture_output=True, text=True, timeout=60, env=env)
+        if r.returncode != 0:
+            raise RuntimeError(f'hermes profile create failed: {(r.stdout + r.stderr).strip()[:300]}')
+    ak = ep.get('api_key') or ''
+    settings = [
+        ('model.default', model_id),
+        ('model.provider', 'custom'),
+        ('model.base_url', ep.get('base_url') or ''),
+        ('model.api_key', '${HERMES_MODEL_API_KEY}' if ak else ''),
+        ('model.context_length', '0'),
+    ]
+    for key, val in settings:
+        if not val:
+            continue
+        subprocess.run(['hermes', '-p', profile, 'config', 'set', key, val],
+                       capture_output=True, text=True, timeout=30, env=env)
+    if ak:
+        _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', ak)
+    if eps.get(eid) is not None and (eps[eid].get('hermes_profile') or '') != profile:
+        eps[eid]['hermes_profile'] = profile
+        _cloud_save(eps)
+    return profile
+
+
+@app.route('/api/cloud')
+def cloud_list():
+    eps = _cloud_load()
+    probes = {}
+    for eid in eps:
+        hit = _CLOUD_PROBE_CACHE.get(eid)
+        probes[eid] = hit[1] if hit and time.monotonic() - hit[0] < 60 else None
+    return jsonify({'success': True,
+                    'endpoints': [_cloud_public(k, v) for k, v in eps.items()],
+                    'providers': CLOUD_PROVIDERS,
+                    'probes': probes, 'max': CLOUD_MAX_ENDPOINTS})
+
+
+@app.route('/api/cloud/add', methods=['POST'])
+def cloud_add():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()[:60]
+    base = str(data.get('base_url') or '').strip()
+    provider = str(data.get('provider') or '').strip().lower()
+    preset = next((p for p in CLOUD_PROVIDERS if p['id'] == provider), None)
+    if preset and not base:
+        base = preset['base_url']   # preset means "paste a key and go"
+    if not name and preset:
+        name = preset['label']
+    key = str(data.get('api_key') or '').strip()[:400]
+    model = str(data.get('model') or '').strip()[:120]
+    if model.startswith('models/'):
+        model = model[len('models/'):]  # Google's list ids carry the prefix
+    if not name:
+        return jsonify({'success': False, 'message': 'name required'}), 400
+    if not re.match(r'^https?://[^\s/]+', base):
+        return jsonify({'success': False,
+                        'message': 'base_url must start with http:// or https://'}), 400
+    eps = _cloud_load()
+    if len(eps) >= CLOUD_MAX_ENDPOINTS:
+        return jsonify({'success': False,
+                        'message': f'cloud endpoint limit reached ({CLOUD_MAX_ENDPOINTS})'}), 400
+    eid = 'c' + os.urandom(4).hex()
+    eps[eid] = {'name': name, 'base_url': _cloud_norm_base(base), 'api_key': key,
+                'model': model, 'added': time.time(),
+                'provider': preset['id'] if preset else _cloud_provider_for(base)}
+    try:
+        _cloud_save(eps)
+    except OSError as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+    return jsonify({'success': True, 'id': eid, 'endpoint': _cloud_public(eid, eps[eid])})
+
+
+@app.route('/api/cloud/remove', methods=['POST'])
+def cloud_remove():
+    data = request.get_json(silent=True) or {}
+    eid = str(data.get('id') or '')
+    eps = _cloud_load()
+    if eid not in eps:
+        return jsonify({'success': False, 'message': 'endpoint not found'}), 404
+    del eps[eid]
+    try:
+        _cloud_save(eps)
+    except OSError as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+    _CLOUD_PROBE_CACHE.pop(eid, None)
+    return jsonify({'success': True})
+
+
+@app.route('/api/cloud/set', methods=['POST'])
+def cloud_set():
+    """Update a saved cloud endpoint: default model and/or the chat frontend
+    its Launch button opens. Mirrors /api/services/<key>/chat-harness; before
+    this the only way to change an endpoint's model was remove + re-add."""
+    data = request.get_json(silent=True) or {}
+    eid = str(data.get('id') or '')
+    eps = _cloud_load()
+    ep = eps.get(eid)
+    if ep is None:
+        return jsonify({'success': False, 'message': 'endpoint not found'}), 404
+    if data.get('model') is not None:
+        m = str(data.get('model') or '').strip()[:120]
+        # Google's /models lists ids as 'models/<name>'; normalize the
+        # redundant prefix so the stored default always equals a bare chat
+        # model name. Names with meaningful slashes (meta-llama/…) are kept.
+        if m.startswith('models/'):
+            m = m[len('models/'):]
+        ep['model'] = m
+    if data.get('harness') is not None:
+        kind = str(data.get('harness') or 'hermes')
+        if kind not in CHAT_HARNESS_KINDS:
+            return jsonify({'success': False,
+                            'message': f'Unknown harness: {kind}'}), 400
+        # Switching frontends tears down any harness process we started for
+        # this card; the next Launch brings up the newly selected one.
+        _stop_harness(f'cloud-{eid}')
+        if kind == 'hermes':
+            ep.pop('chat_harness', None)
+        else:
+            ep['chat_harness'] = kind
+    try:
+        _cloud_save(eps)
+    except OSError as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+    _CLOUD_PROBE_CACHE.pop(eid, None)
+    return jsonify({'success': True, 'endpoint': _cloud_public(eid, ep)})
+
+
+@app.route('/api/cloud/probe/<eid>')
+def cloud_probe_route(eid):
+    r = _cloud_probe(eid, force=request.args.get('force') == '1')
+    if r is None:
+        return jsonify({'success': False, 'message': 'endpoint not found'}), 404
+    return jsonify({'success': True, **r})
+
+
+@app.route('/api/cloud/chat', methods=['POST'])
+def cloud_chat():
+    """Server-side proxy to {base}/chat/completions. History is trimmed hard
+    (last 32 msgs, 16k chars each) so the card can never be talked into
+    forwarding a megabyte prompt, and the key stays in the backend."""
+    data = request.get_json(silent=True) or {}
+    ep = _cloud_load().get(str(data.get('id') or ''))
+    if ep is None:
+        return jsonify({'success': False, 'message': 'endpoint not found'}), 404
+    raw_msgs = data.get('messages')
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return jsonify({'success': False, 'message': 'messages required'}), 400
+    msgs = [{'role': str(m.get('role') or 'user')[:16],
+             'content': str(m.get('content') or '')[:16000]}
+            for m in raw_msgs[-32:] if isinstance(m, dict)]
+    model = str(data.get('model') or ep.get('model') or '').strip()[:160]
+    if not model:
+        return jsonify({'success': False,
+                        'message': 'no model chosen — pick one (the endpoint advertises none if the probe failed)'}), 400
+    payload = {'model': model, 'messages': msgs}
+    try:
+        mt = data.get('max_tokens')
+        if mt:
+            payload['max_tokens'] = max(1, min(8192, int(mt)))
+    except (TypeError, ValueError):
+        pass
+    try:
+        req = urllib.request.Request(
+            (ep.get('base_url') or '') + '/chat/completions',
+            data=json.dumps(payload).encode('utf-8'), method='POST',
+            headers={'Content-Type': 'application/json'})
+        if ep.get('api_key'):
+            req.add_header('Authorization', 'Bearer ' + ep['api_key'])
+        with urllib.request.urlopen(req, timeout=90) as r:
+            out = json.loads(r.read().decode('utf-8', 'replace'))
+        choice = (out.get('choices') or [{}])[0]
+        content = ((choice.get('message') or {}).get('content'))
+        if content is None:
+            content = choice.get('text') or ''
+        return jsonify({'success': True, 'content': str(content)[:32000],
+                        'model': out.get('model') or model,
+                        'usage': out.get('usage') or {},
+                        'finish_reason': choice.get('finish_reason') or ''})
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode('utf-8', 'replace')[:300]
+        except Exception:
+            body = ''
+        return jsonify({'success': False,
+                        'message': f'provider returned HTTP {e.code}: {body}'}), 502
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)[:200]}), 502
+
+
+def _engine_first_model(port, api_key=''):
+    """The id of the first model an OpenAI server on `port` serves ('' when it
+    did not answer or serves nothing) — lets /api/chat fill in the model for
+    cards whose config doesn't name one."""
+    try:
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/v1/models')
+        if api_key:
+            req.add_header('Authorization', f'Bearer {api_key}')
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = json.loads(r.read().decode('utf-8', 'replace'))
+        models = data.get('data') or []
+        return str((models[0] or {}).get('id') or '') if models else ''
+    except Exception:
+        return ''
+
+
+def _chat_via_hermes_agent(profile, msgs, session_id):
+    """Run one Chat-tab turn through a Hermes profile's AGENT (memory, tools)
+    instead of the bare engine. Returns a Flask response, or None when Hermes
+    is not installed (caller falls back to the raw engine proxy).
+
+    The profile is the one bound to the service card, so its model IS this
+    card's endpoint — the loaded model still answers, but now as the agent.
+    Session continuity: --continue <name> keyed on the tab's conversation id,
+    so only the newest user message travels; Hermes' own session holds the
+    rest. run-budget caps a runaway agent turn."""
+    binp = _hermes_bin()
+    if not binp:
+        return None
+    last = ''
+    for m in reversed(msgs):
+        if m.get('role') == 'user':
+            last = m.get('content') or ''
+            break
+    if not last:
+        return jsonify({'success': False, 'message': 'no user message to send'}), 400
+    adir = Path.home() / '.llm-manager' / 'chat-agent'
+    adir.mkdir(parents=True, exist_ok=True)
+    import tempfile
+    qf = tempfile.NamedTemporaryFile('w', suffix='.txt', dir=str(adir),
+                                     delete=False, encoding='utf-8')
+    try:
+        qf.write(last[:16000])
+        qf.close()
+        cmd = [binp] + (['-p', profile] if profile else []) + [
+            'chat', '--oneshot', '-Q', '--format', 'text',
+            '--query-file', qf.name, '--in', str(adir),
+        ]
+        sess = re.sub(r'[^A-Za-z0-9_-]+', '-', session_id or '')[:64]
+        if sess:
+            cmd += ['--continue', f'lmgr-{sess}', '--create-if-missing']
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=400, stdin=subprocess.DEVNULL,
+                               env=os.environ.copy())
+        except subprocess.TimeoutExpired:
+            return jsonify({'success': False, 'message':
+                            'the agent turn exceeded its 400s budget'}), 504
+        out = (r.stdout or '').strip()
+        # -Q quiet mode appends 'session_id: <hash>' — chat display only.
+        while out and out.splitlines()[-1].strip().startswith('session_id:'):
+            out = out.rsplit('\n', 1)[0].strip() if '\n' in out else ''
+        if r.returncode != 0 and not out:
+            err = (r.stderr or '').strip().splitlines()
+            return jsonify({'success': False, 'message':
+                            (err[-1] if err else f'hermes exited {r.returncode}')[:300]}), 502
+        return jsonify({'success': True, 'content': out[:32000],
+                        'model': f'hermes-agent({profile or "default"})',
+                        'usage': {}, 'finish_reason': 'stop'})
+    finally:
+        try:
+            os.unlink(qf.name)
+        except OSError:
+            pass
+
+
+@app.route('/api/chat', methods=['POST'])
+def chat_tab_proxy():
+    """The Chat tab's single endpoint: talk to anything the manager can reach.
+    {'target':'service','key':...} proxies to the card's chat port
+    (_service_api_port — shim-aware, so Chat-tab tokens land on the
+    Throughput card); {'target':'cloud','id':...} proxies to a saved cloud
+    endpoint. Same hard trimming as cloud_chat (last 32 messages, 16k chars
+    each) and the API key never leaves the backend — the browser only ever
+    names the target."""
+    data = request.get_json(silent=True) or {}
+    target = str(data.get('target') or '')
+    raw_msgs = data.get('messages')
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return jsonify({'success': False, 'message': 'messages required'}), 400
+    msgs = [{'role': str(m.get('role') or 'user')[:16],
+             'content': str(m.get('content') or '')[:16000]}
+            for m in raw_msgs[-32:] if isinstance(m, dict)]
+    base = api_key = ''
+    model = str(data.get('model') or '').strip()[:160]
+    timeout = 90
+    if target == 'service':
+        key = str(data.get('key') or '')
+        svc = SERVICES.get(key)
+        if svc is None:
+            return jsonify({'success': False, 'message': 'service not found'}), 404
+        # Hermes-harness cards chat through the bound Hermes profile's AGENT:
+        # memory (OpenViking when configured), skills, tools — the card's own
+        # endpoint still answers (the profile is bound to it). agent:false in
+        # the body asks for the bare-engine proxy instead.
+        if str(svc.get('chat_harness') or 'hermes') == 'hermes' and data.get('agent') is not False:
+            out = _chat_via_hermes_agent(_hermes_profile_for_service(key, svc),
+                                         msgs, str(data.get('session') or ''))
+            if out is not None:
+                return out
+        port = _service_api_port(key, svc)
+        base = f'http://127.0.0.1:{port}/v1'
+        api_key = svc.get('api_key', '')
+        timeout = 300  # a local engine generating a long answer on one GPU
+        if not model:
+            # The engine's advertised id first: the card's display name can
+            # differ from what llama.cpp/vLLM actually serves ("Qwen3.8-Flash-Next
+            # IQ3_S" vs 'qwen3.8-flash-next-iq3_s'), and a mismatched id is a
+            # 404 the user can't act on.
+            model = _engine_first_model(port, api_key) or str(svc.get('model') or '').strip()[:160]
+    elif target == 'cloud':
+        ep = _cloud_load().get(str(data.get('id') or ''))
+        if ep is None:
+            return jsonify({'success': False, 'message': 'endpoint not found'}), 404
+        base = ep.get('base_url') or ''
+        api_key = ep.get('api_key') or ''
+        if not model:
+            model = str(ep.get('model') or '').strip()[:160]
+    else:
+        return jsonify({'success': False,
+                        'message': "target must be 'service' or 'cloud'"}), 400
+    if not model:
+        return jsonify({'success': False, 'message':
+                        'no model chosen — pick one (the target advertises none)'}), 400
+    payload = {'model': model, 'messages': msgs}
+    try:
+        mt = data.get('max_tokens')
+        if mt:
+            payload['max_tokens'] = max(1, min(8192, int(mt)))
+    except (TypeError, ValueError):
+        pass
+    try:
+        tp = data.get('temperature')
+        if tp is not None:
+            payload['temperature'] = max(0.0, min(2.0, float(tp)))
+    except (TypeError, ValueError):
+        pass
+    try:
+        req = urllib.request.Request(
+            base.rstrip('/') + '/chat/completions',
+            data=json.dumps(payload).encode('utf-8'), method='POST',
+            headers={'Content-Type': 'application/json'})
+        if api_key:
+            req.add_header('Authorization', 'Bearer ' + api_key)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            out = json.loads(r.read().decode('utf-8', 'replace'))
+        choice = (out.get('choices') or [{}])[0]
+        content = ((choice.get('message') or {}).get('content'))
+        if content is None:
+            content = choice.get('text') or ''
+        return jsonify({'success': True, 'content': str(content)[:32000],
+                        'model': out.get('model') or model,
+                        'usage': out.get('usage') or {},
+                        'finish_reason': choice.get('finish_reason') or ''})
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode('utf-8', 'replace')[:300]
+        except Exception:
+            body = ''
+        return jsonify({'success': False,
+                        'message': f'provider returned HTTP {e.code}: {body}'}), 502
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)[:200]}), 502
+
+
+@app.route('/api/watchdog')
+def watchdog_state():
+    return jsonify({'success': True,
+                    'services': {k: _watchdog_view(k) for k in SERVICES},
+                    'log_max_mb': LOG_MAX_BYTES // (1024 * 1024)})
+
+
+@app.route('/api/service/<service_key>/settings', methods=['POST'])
+def set_service_settings(service_key):
+    """Per-card supervisor knobs (currently: restart_on_crash). Persisted to
+    services.json so the choice survives restarts and manager updates."""
+    if service_key not in SERVICES:
+        return jsonify({'success': False, 'message': 'Service not found'}), 404
+    data = request.get_json(silent=True) or {}
+    if 'restart_on_crash' in data:
+        SERVICES[service_key]['restart_on_crash'] = bool(data['restart_on_crash'])
+    save_services_config()
+    return jsonify({'success': True,
+                    'restart_on_crash': bool(SERVICES[service_key].get('restart_on_crash', True))})
 
 
 # --- LLM Manager self-updater (GitHub) ---
@@ -4291,6 +6024,25 @@ def updater_check():
 def updater_apply():
     """Apply updates: git pull --ff-only, rebuild + redeploy the frontend,
     then restart the backend service (detached — it kills this process)."""
+    # Record the commit currently running as the rollback point (the updater
+    # is the only thing that moves this checkout, so "the commit before the
+    # last pull" is exactly the last-good code state). Settings are snapshotted
+    # too: if an update's migrations write config the old code can't read, the
+    # paired stack-*-pre-update snapshot restores it.
+    ok_head, head_sha = _git(['rev-parse', 'HEAD'])
+    if ok_head and head_sha:
+        try:
+            hist = _load_update_history()
+            hist.append({'sha': head_sha, 'version': _manager_version(),
+                         'date': datetime.now().isoformat(timespec='seconds')})
+            _save_update_history(hist)
+        except Exception as e:
+            print(f'update-history record failed: {e}', flush=True)
+    try:
+        make_stack_backup('pre-update')
+        _prune_stack_backups()
+    except Exception as e:
+        print(f'pre-update stack snapshot failed: {e}', flush=True)
     # Discard any local (uncommitted) version bump so the pull can't conflict
     # with it; we re-bump after the pull.
     _git(['checkout', '--', 'VERSION'])
@@ -4324,6 +6076,120 @@ def updater_apply():
     except Exception:
         pass
     return jsonify({'success': True, 'message': 'Update applied — the UI is reloading.', 'version': version, 'build': build_out[-500:]})
+
+# --- Updater rollback ---------------------------------------------------------
+# The updater only ever fast-forwards this checkout, so the pre-pull commit is
+# a safe rollback target: git reset --hard back to it, and the next update
+# fast-forwards forward again. The history lives in config/ (a settings file,
+# so it rides in every stack backup); its own entries are re-restored by the
+# rollback's settings-restore step, then trimmed to points strictly older than
+# the target so repeated rollbacks step back update by update.
+UPDATE_HISTORY_FILE = Path(__file__).resolve().parent / 'config' / 'update_history.json'
+
+def _load_update_history():
+    try:
+        data = json.loads(UPDATE_HISTORY_FILE.read_text())
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def _save_update_history(hist):
+    try:
+        UPDATE_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        UPDATE_HISTORY_FILE.write_text(json.dumps(hist[-10:], indent=2))
+    except Exception as e:
+        print(f'update-history save failed: {e}', flush=True)
+
+def _rollback_target():
+    """Newest recorded pre-update commit that isn't the current HEAD."""
+    ok, head = _git(['rev-parse', 'HEAD'])
+    if not ok:
+        return None
+    for h in reversed(_load_update_history()):
+        sha = h.get('sha') or ''
+        if sha and sha != head:
+            return h
+    return None
+
+@app.route('/api/updater/rollback-info')
+def updater_rollback_info():
+    ok, head = _git(['rev-parse', 'HEAD'])
+    target = _rollback_target()
+    return jsonify({
+        'success': True,
+        'available': bool(target),
+        'target': target,
+        'commit': (head or '')[:8],
+        'version': _manager_version(),
+    })
+
+@app.route('/api/updater/rollback', methods=['POST'])
+def updater_rollback():
+    """Roll the code back to the commit recorded before the last update.
+
+    Current settings are deliberately KEPT (a pre-rollback stack snapshot is
+    taken first, and reset --hard's collateral damage under config/ is undone
+    from it afterwards) — the usual reason to roll back is bad code, not bad
+    settings. If an update's config migrations break the older code, a
+    stack-*-pre-update snapshot restores those too."""
+    target = _rollback_target()
+    if not target:
+        return jsonify({'success': False,
+                        'message': 'No recorded pre-update commit to roll back to.'}), 400
+    sha = target['sha']
+    ok, _ = _git(['cat-file', '-e', sha + '^{commit}'])
+    if not ok:
+        return jsonify({'success': False,
+                        'message': 'The recorded commit is no longer in this checkout.'}), 400
+    ok, _ = _git(['merge-base', '--is-ancestor', sha, 'HEAD'])
+    if not ok:
+        return jsonify({'success': False,
+                        'message': 'The recorded commit is not an ancestor of HEAD.'}), 400
+    try:
+        snap_path = make_stack_backup('pre-rollback')
+    except Exception as e:
+        return jsonify({'success': False,
+                        'message': f'Could not snapshot settings first: {e}'}), 500
+    ok, out = _git(['reset', '--hard', sha], timeout=60)
+    if not ok:
+        return jsonify({'success': False, 'message': f'git reset failed: {out[:300]}'}), 500
+    # reset --hard also reverted runtime state under config/ — put the
+    # current settings back from the snapshot taken a second ago (VERSION is
+    # left at the rolled-back commit's value so the footer matches the code).
+    try:
+        with tarfile.open(snap_path, 'r:gz') as tf:
+            members = [m for m in tf.getmembers()
+                       if m.isfile() and m.name not in ('manifest.json', 'VERSION')]
+            tf.extractall(REPO_DIR, members=members, filter='data')
+    except Exception as e:
+        print(f'rollback settings restore failed: {e}', flush=True)
+    # Trim history to points strictly older than the new HEAD.
+    trimmed = []
+    for h in _load_update_history():
+        ok_a, _ = _git(['merge-base', '--is-ancestor', h.get('sha') or '', sha])
+        if ok_a:
+            trimmed.append(h)
+    _save_update_history(trimmed)
+    # Rebuild + redeploy the frontend, then restart the backend detached —
+    # same shape as updater_apply (the restart kills this process).
+    try:
+        r = subprocess.run(['bash', 'build.sh'], cwd=str(REPO_DIR / 'frontend'),
+                           capture_output=True, text=True, timeout=600)
+        build_out = (r.stdout + r.stderr).strip()
+    except Exception as e:
+        build_out = str(e)
+    try:
+        subprocess.Popen(
+            ['systemctl', '--user', 'restart', 'vllm-manager-backend'],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+    return jsonify({'success': True, 'message': 'Rolled back — the UI is reloading.',
+                    'to_version': target.get('version'), 'to_commit': sha[:8],
+                    'build': build_out[-500:]})
 
 def _resolve_log_file(service):
     """Resolve a service's log file, with loader-specific fallbacks.
@@ -6429,10 +8295,41 @@ def _totals_flush_now(reason):
     except Exception as e:
         print(f'totals: flush failed ({reason}): {e}')
 
+def _child_care_enabled():
+    """True when this backend should unload its model services on death.
+
+    The AppImage sets LLM_MANAGER_CHILD_CARE=1 in its units and do_start: an
+    AppImage IS the whole system for its user, so when it stops, every model
+    and container it started should stop with it. The classic install leaves
+    the var unset and keeps the long-standing behavior (models survive a
+    backend restart / upgrade)."""
+    return os.environ.get("LLM_MANAGER_CHILD_CARE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _child_care_shutdown():
+    """Kill the models/containers/venvs this manager started (best effort)."""
+    try:
+        results = _stop_all_local(shutdown=True)
+        touched = [k for k, v in results.items() if v.get("message") != "not running"]
+        if touched:
+            print(f"child-care: unloaded {len(touched)} service(s) on shutdown: "
+                  f"{', '.join(touched)}", flush=True)
+    except Exception as e:
+        print(f"child-care: stop-all failed on shutdown: {e}", flush=True)
+
+
+if _child_care_enabled():
+    # Also unload on a clean interpreter exit (no signal). The signal handler
+    # below uses os._exit, so the two paths never double-run.
+    atexit.register(_child_care_shutdown)
+
+
 def _totals_signal_handler(signum, frame):
     # SIGTERM (systemctl stop/restart) and SIGINT would otherwise kill the
     # process without running atexit handlers — flush, then exit clean.
     _totals_flush_now(f'signal {signum}')
+    if _child_care_enabled():
+        _child_care_shutdown()
     os._exit(0)
 
 # Flush on every exit path: SIGTERM/SIGINT (systemctl stop/restart) and
@@ -6684,6 +8581,8 @@ def reset_totals():
             except OSError:
                 pass
         for old in sorted(bdir.glob('*-*'))[:-20]:   # keep the newest 20
+            if old.name.startswith('stack-'):       # stack archives: own retention
+                continue
             old.unlink(missing_ok=True)
     except Exception:
         pass
@@ -7074,6 +8973,11 @@ def _ledger_snapshot(force=False):
             if Path(src).exists():
                 shutil.copy2(src, bdir / f'{Path(src).stem}-{stamp}{Path(src).suffix}')
         for old in sorted(bdir.glob('*-*'))[:-20]:
+            # Never touch whole-stack archives — they have their own retention
+            # (_prune_stack_backups) and would otherwise fall off the end of
+            # this 20-file budget within a day or two of snapshots.
+            if old.name.startswith('stack-'):
+                continue
             old.unlink(missing_ok=True)
     except Exception as e:
         print(f'ledger snapshot failed: {e}', flush=True)
@@ -7337,6 +9241,7 @@ def get_system_info():
             pass
 
         return jsonify({
+            'boot_time': BOOT_TIME,
             'cpu_percent': cpu_percent,
             'cpu_name': cpu_name,
             'cpu_mhz': cpu_mhz,
@@ -7959,6 +9864,106 @@ def models_map_reveal():
     return jsonify({'success': ok, 'via': msg} if ok else {'success': False, 'error': msg})
 
 
+# Model Map name matching (store-managed reference -> physical file).
+# Quant labels merge into ONE token before splitting: IQ3_S -> iq3s,
+# IQ3_XXS -> iq3xxs, Q4_K_M -> q4km. Splitting on '_' left 'IQ3_S' and
+# 'IQ3_XXS' sharing the token 'iq3', so an un-downloaded catalog row could
+# claim the other variant's file off disk — the map then double-counted the
+# same 78 GB (one bogus "managed model" row + one orphan file row).
+_MM_QUANT_MERGE = re.compile(
+    r'(iq|q|nf|bf|fp|nvfp|mxfp|w)(\d+)[\s_-]*'
+    r'(xxs|k_xl|k_m|k_s|k_x|xs|k|xl|l|m|s)\b')
+
+
+def _mm_toks(name):
+    name = _MM_QUANT_MERGE.sub(
+        lambda mo: mo.group(1) + mo.group(2) + mo.group(3).replace('_', ''),
+        name.lower())
+    parts = [x for x in re.split(r'[^a-z0-9]+', name) if x]
+    t = set(parts)
+    merged = set()
+    for i in range(len(parts) - 1):
+        # dotted-number merges: qwen3.8 → also qwen38 (paiton dir names)
+        if re.match(r'^[a-z]+[0-9]+$', parts[i]) and re.match(r'^[0-9]{1,2}b?$', parts[i + 1]):
+            merged.add(parts[i] + parts[i + 1])
+    return t | merged
+
+
+def _mm_quants(t):
+    return {x for x in t if re.match(r'^(iq|q|nf|bf|fp|nvfp|mxfp|w)[0-9]', x)}
+
+
+def _mm_collapsed(name):
+    return re.sub(r'[^a-z0-9]+', '', name.lower())
+
+
+def _mm_match(ref, display_name, disk, is_svc=False):
+    """Find the on-disk entry that a store-managed/service model reference
+    points at, or None. disk entries may carry '_claimed' once claimed
+    (service refs may still re-claim them)."""
+    st_name = ref.split('/').pop()
+    # drop a trailing loader label ("… (Radiance)", "… (vLLM)")
+    sl = re.sub(r'\s*\([^()]*\)$', '', st_name).strip()
+    if len([x for x in re.split(r'[^a-z0-9]+', sl.lower()) if x]) >= 4:
+        st_name = sl
+    st_full = _mm_toks(ref)  # keeps org prefix — better overlap scoring
+    cand = None
+    # A) exact / ends-with name match (LM Studio service models are
+    #    filenames; HF org/repo matches the scan name).
+    for d in disk:
+        if d.get('_claimed') and not is_svc:
+            continue
+        if d['name'].lower() == st_name.lower() or \
+           st_name.lower().endswith(d['name'].lower()):
+            cand = d
+            break
+    # B) token subset: store tokens ⊆ file tokens (org prefix dropped).
+    if cand is None:
+        st = _mm_toks(st_name)
+        if st:
+            for d in disk:
+                if (d.get('_claimed') and not is_svc) or re.search(r'mmproj|projector', d['name'], re.I):
+                    continue
+                dt = _mm_toks(os.path.basename(d['path']) + ' ' +
+                              os.path.basename(os.path.dirname(d['path'])))
+                if st <= dt:
+                    cand = d
+                    break
+    # C) relaxed: ≥70% of store tokens overlap, and every quant token
+    #    of the reference must be in the file (no Q2→IQ3, no IQ3_XXS→IQ3_S
+    #    mismatches). Scores on the full ref (org prefix included) so org
+    #    repos win over same-size local files.
+    if cand is None:
+        st = st_full
+        if len(st) >= 4:
+            best, best_score = None, (0, 0.0)
+            for d in disk:
+                if (d.get('_claimed') and not is_svc) or re.search(r'mmproj|projector', d['name'], re.I):
+                    continue
+                dt = _mm_toks(os.path.basename(d['path']) + ' ' +
+                              os.path.basename(os.path.dirname(d['path'])))
+                overlap = len(st & dt)
+                if overlap >= 0.7 * len(st) and overlap >= 3 and _mm_quants(st) <= dt:
+                    score = (overlap, d.get('size_gb') or 0.0)
+                    if score > best_score:
+                        best, best_score = d, score
+            cand = best
+    # D) subsequence: collapsed file/parent name inside the store name
+    #    (paiton model-cache: qwen38-mxfp4 ⊂ "Qwen3.8 27B (MXFP4)").
+    if cand is None:
+        mc = _mm_collapsed(display_name)
+        for d in disk:
+            if d.get('_claimed') and not is_svc:
+                continue
+            fc = _mm_collapsed(os.path.basename(os.path.dirname(d['path'])))
+            if len(fc) >= 8:
+                it = iter(mc)
+                if all(c in it for c in fc):
+                    cand = d
+                    break
+    return cand
+
+
 @app.route('/api/models/map')
 def models_map():
     """Model Map: detected models grouped by top-level drive location.
@@ -8048,23 +10053,6 @@ def models_map():
 
     # Resolve store-managed and service references (no direct path) to the
     # physical files they point at, so every entry shows a real location.
-    def _toks(name):
-        parts = [x for x in re.split(r'[^a-z0-9]+', name.lower()) if x]
-        t = set(parts)
-        merged = set()
-        for i in range(len(parts) - 1):
-            # dotted-number merges: qwen3.8 → also qwen38 (paiton dir names)
-            if re.match(r'^[a-z]+[0-9]+$', parts[i]) and re.match(r'^[0-9]{1,2}b?$', parts[i + 1]):
-                merged.add(parts[i] + parts[i + 1])
-        return t | merged
-
-    def _quants(t):
-        return {x for x in t if re.match(
-            r'^(iq[0-9]|q[0-9]|bf[0-9]|fp[0-9]|nvfp[0-9]|mxfp[0-9]|w[0-9])', x)}
-
-    def _collapsed(name):
-        return re.sub(r'[^a-z0-9]+', '', name.lower())
-
     disk = [m for m in dedup.values()
             if m.get('path') and (m.get('size_gb') or 0) > 0]
     for m in dedup.values():
@@ -8074,67 +10062,8 @@ def models_map():
         # what's inside the parens
         mm = re.match(r'^LM Studio \((.+?)\)', m['name'])
         ref = mm.group(1) if mm else m['name']
-        st_name = ref.split('/').pop()
-        # drop a trailing loader label ("… (Radiance)", "… (vLLM)")
-        sl = re.sub(r'\s*\([^()]*\)$', '', st_name).strip()
-        if len([x for x in re.split(r'[^a-z0-9]+', sl.lower()) if x]) >= 4:
-            st_name = sl
-        st_full = _toks(ref)  # keeps org prefix — better overlap scoring
         is_svc = bool(m.get('from_service'))
-        cand = None
-        # A) exact / ends-with name match (LM Studio service models are
-        #    filenames; HF org/repo matches the scan name).
-        for d in disk:
-            if d.get('_claimed') and not is_svc:
-                continue
-            if d['name'].lower() == st_name.lower() or \
-               st_name.lower().endswith(d['name'].lower()):
-                cand = d
-                break
-        # B) token subset: store tokens ⊆ file tokens (org prefix dropped).
-        if cand is None:
-            st = _toks(st_name)
-            if st:
-                for d in disk:
-                    if (d.get('_claimed') and not is_svc) or re.search(r'mmproj|projector', d['name'], re.I):
-                        continue
-                    dt = _toks(os.path.basename(d['path']) + ' ' +
-                               os.path.basename(os.path.dirname(d['path'])))
-                    if st <= dt:
-                        cand = d
-                        break
-        # C) relaxed: ≥70% of store tokens overlap, and every quant token
-        #    of the reference must be in the file (no Q2→IQ3 mismatches).
-        #    Scores on the full ref (org prefix included) so org repos win
-        #    over same-size local files.
-        if cand is None:
-            st = st_full
-            if len(st) >= 4:
-                best, best_score = None, (0, 0.0)
-                for d in disk:
-                    if (d.get('_claimed') and not is_svc) or re.search(r'mmproj|projector', d['name'], re.I):
-                        continue
-                    dt = _toks(os.path.basename(d['path']) + ' ' +
-                               os.path.basename(os.path.dirname(d['path'])))
-                    overlap = len(st & dt)
-                    if overlap >= 0.7 * len(st) and overlap >= 3 and _quants(st) <= dt:
-                        score = (overlap, d.get('size_gb') or 0.0)
-                        if score > best_score:
-                            best, best_score = d, score
-                cand = best
-        # D) subsequence: collapsed file/parent name inside the store name
-        #    (paiton model-cache: qwen38-mxfp4 ⊂ "Qwen3.8 27B (MXFP4)").
-        if cand is None:
-            mc = _collapsed(m['name'])
-            for d in disk:
-                if d.get('_claimed') and not is_svc:
-                    continue
-                fc = _collapsed(os.path.basename(os.path.dirname(d['path'])))
-                if len(fc) >= 8:
-                    it = iter(mc)
-                    if all(c in it for c in fc):
-                        cand = d
-                        break
+        cand = _mm_match(ref, m['name'], disk, is_svc)
         if cand is not None:
             cand['_claimed'] = True
             m['path'] = cand['path']
@@ -8834,18 +10763,35 @@ def stop_comfyui():
 
 @app.route('/api/comfyui/start', methods=['POST'])
 def start_comfyui():
-    """Start the headless ComfyUI server on the chosen GPU.
+    """Start the headless ComfyUI server on the chosen GPU(s).
 
-    Body: {gpu: <int index>, dir?: <checkout path, default ~/ComfyUI-plain>}.
-    Mirrors the ~/Desktop/AI/comfyui-9700.sh / -9070.sh launchers (same flags,
-    same log file) but takes the GPU index from the request instead of
-    hardcoding it. Works on AMD (HIP_VISIBLE_DEVICES) and NVIDIA
-    (CUDA_VISIBLE_DEVICES) — both are set.
+    Body: {gpu: <int index or list of indices>, dir?: <checkout path, default
+    ~/ComfyUI-plain>}. Mirrors the ~/Desktop/AI/comfyui-9700.sh / -9070.sh
+    launchers (same flags, same log file) but takes the GPU index from the
+    request instead of hardcoding it. Works on AMD (HIP_VISIBLE_DEVICES) and
+    NVIDIA (CUDA_VISIBLE_DEVICES) — both are set.
+
+    A list of indices makes every picked card visible to one ComfyUI process:
+    the first (lowest) index is the primary device, and nodes that accept a
+    device input (ComfyUI-GGUF loaders, and the MultiGPU-style packs) can pin
+    their model/section to the other card — which is how a workflow spreads
+    across both cards to fit when one card's VRAM is not enough. ComfyUI core
+    has no --multi-gpu flag, so no flag is added (unknown args crash its
+    argparse); visibility alone is what enables the split.
     """
     body = request.get_json(silent=True) or {}
     gpu = body.get('gpu')
-    if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
-        return jsonify({'success': False, 'message': 'gpu must be a non-negative integer index'}), 400
+
+    def _valid_idx(g):
+        return isinstance(g, int) and not isinstance(g, bool) and g >= 0
+
+    if _valid_idx(gpu):
+        gpu_idx = [gpu]
+    elif isinstance(gpu, list) and gpu and all(_valid_idx(g) for g in gpu):
+        gpu_idx = sorted(set(gpu))
+    else:
+        return jsonify({'success': False, 'message':
+                        'gpu must be a non-negative integer index, or a list of indices for both cards'}), 400
 
     pids = _find_comfyui_pids()
     if pids:
@@ -8887,8 +10833,9 @@ def start_comfyui():
         cmd += ['--input-directory', str(shared / 'input'), '--output-directory', str(shared / 'output')]
 
     env = dict(os.environ)
-    env['HIP_VISIBLE_DEVICES'] = str(gpu)      # AMD ROCm
-    env['CUDA_VISIBLE_DEVICES'] = str(gpu)     # NVIDIA
+    dev_list = ','.join(str(g) for g in gpu_idx)
+    env['HIP_VISIBLE_DEVICES'] = dev_list      # AMD ROCm
+    env['CUDA_VISIBLE_DEVICES'] = dev_list     # NVIDIA
     env['GPU_RESOURCE_CACHE_SIZE'] = '0'       # ROCm DynamicVRAM state fix
     # Never leak the manager's Python env into ComfyUI — it is a different
     # venv, and PYTHONPATH/VIRTUAL_ENV from here would break its imports.
@@ -8908,8 +10855,11 @@ def start_comfyui():
     except Exception as e:
         return jsonify({'success': False, 'message': f'Failed to launch ComfyUI: {e}'}), 500
 
-    return jsonify({'success': True, 'pid': proc.pid, 'gpu': gpu, 'dir': str(comfy_dir),
-                    'message': f'ComfyUI starting on GPU {gpu} (pid {proc.pid}) — the UI polls the server, give it ~10s'})
+    gpu_out = gpu_idx[0] if len(gpu_idx) == 1 else gpu_idx
+    where = f'GPU {gpu_idx[0]}' if len(gpu_idx) == 1 else \
+        f'GPUs {gpu_idx[0]}+{gpu_idx[-1]} (node device inputs pin sections to either card)'
+    return jsonify({'success': True, 'pid': proc.pid, 'gpu': gpu_out, 'dir': str(comfy_dir),
+                    'message': f'ComfyUI starting on {where} (pid {proc.pid}) — the UI polls the server, give it ~10s'})
 
 @app.route('/api/comfyui/logs')
 def get_comfyui_logs():
@@ -9074,6 +11024,11 @@ def media_status():
             'running': running, 'model': model, 'port': MEDIA_RADIANCE_PORT,
             'url': f"http://127.0.0.1:{MEDIA_RADIANCE_PORT}/",
             'experimental': True,  # see the paiton note above
+            # Sidebar rows and the media-card dropdown gate on this: after an
+            # uninstall the catalog entries must vanish, not linger. Container
+            # presence counts as installed (a stale-but-up container still needs
+            # a visible Stop).
+            'installed': bool(installer.detect_radiance().get('installed')) or running,
             'gpu': _gpu_info('radiance', installer.detect_radiance()),
             'models': [
                 {'name': n, 'kind': c['kind'], 'size': c['size'], 'tp': c['tp'],
@@ -9082,10 +11037,12 @@ def media_status():
             ],
         },
         'paiton': paiton,
+        'paiton_installed': (bool(installer.detect_paiton_docker().get('installed'))
+                             or any(p['running'] for p in paiton)),
         'paiton_gpu': _gpu_info('paiton_docker', installer.detect_paiton_docker()),
         'backends': installer.media_backends_status(),
     }
-    c['ts'], c['data'] = now, payload
+    c['ts'], c['data'] = now, payload  # type: ignore[reportGeneralTypeIssues]
     return jsonify(payload)
 
 
@@ -9171,6 +11128,41 @@ def media_stop():
     r = subprocess.run(['docker', 'stop', '--time', '30', name], capture_output=True, text=True, timeout=60)
     return jsonify({'success': r.returncode == 0,
                     'message': None if r.returncode == 0 else (r.stderr or 'stop failed')[:300]})
+
+
+@app.route('/api/litellm/router', methods=['POST'])
+def litellm_router_regenerate():
+    """Rebuild ~/litellm/config.yaml from live Manager state (running services
+    + saved cloud endpoints) and bounce the proxy so it picks the routes up.
+    Body (optional): {restart: bool, default true}. This is what a service
+    start/stop implicitly needs — call it after changing the cast."""
+    spec = installer.MEDIA_BACKENDS['litellm']
+    if not installer.detect_media_backend('litellm')['installed']:
+        return jsonify({'success': False,
+                        'message': 'LiteLLM is not installed — use its Backend Installers card first'}), 400
+    summary, err = _litellm_write_router(Path(os.path.expanduser(spec['dir'])))
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    body = request.get_json(silent=True) or {}
+    restart = body.get('restart', True)
+    pids = _find_media_backend_pids('litellm')
+    if restart and pids:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.time() + 6
+        while time.time() < deadline and installer._port_listening(spec['port'], ttl=0):
+            time.sleep(0.3)
+        ok, msg = _litellm_ensure_running()  # relaunch with the fresh config
+        if not ok:
+            return jsonify({'success': False, 'summary': summary, 'message': msg}), 500
+        return jsonify({'success': True, 'summary': summary, 'restarted': True})
+    running = installer._port_listening(spec['port'], ttl=0)
+    return jsonify({'success': True, 'summary': summary, 'restarted': False,
+                    'note': ('gateway is running — routes apply on its next start'
+                             if running else 'gateway is not running')})
 
 
 @app.route('/api/media/logs')
@@ -9285,6 +11277,13 @@ def _media_backend_cmd(slug, d, port, model=None):
     if slug == 'localai':
         return ([str(d / 'local-ai'), '--address', f'127.0.0.1:{port}'],
                 str(d), {'LOCALAI_MODULES': 'all'})
+    if slug == 'litellm':
+        # config.yaml (routes) is regenerated right before every start —
+        # see _litellm_write_router. HOST keeps the proxy loopback-only: the
+        # default 0.0.0.0 bind would expose the master key + every cloud key.
+        return ([str(d / 'venv/bin/litellm'), '--config', str(d / 'config.yaml'),
+                 '--host', '127.0.0.1', '--port', str(port)],
+                str(d), {'HOST': '127.0.0.1', 'PORT': str(port)})
     if slug == 'musicgpt':
         # MusicGPT's inference engine only has a CUDA backend — --gpu is
         # NVIDIA-only; AMD/Intel runs stay on CPU (ORT-cuda would fail).
@@ -9442,6 +11441,12 @@ def media_backend_start():
     if slug == 'diffrhythm':
         return jsonify({'success': False,
                         'message': 'DiffRhythm has no server — run its inference scripts'}), 400
+    if slug == 'litellm':
+        # Routes come from live Manager state (running services + saved cloud
+        # endpoints) — regenerate on every start so the table is never stale.
+        summary, err = _litellm_write_router(Path(det['dir']))
+        if err:
+            return jsonify({'success': False, 'message': err}), 400
     gpu = body.get('gpu')
     if not isinstance(gpu, int) or isinstance(gpu, bool) or gpu < 0:
         gpu = 0
@@ -9653,6 +11658,8 @@ def _installer_detect_snapshot(venv, comfy_dir, tools_venv, vcc_profile, ov_prof
         'aider': installer.detect_aider(),
         'opencode': installer.detect_opencode(),
         'openclaw': installer.detect_openclaw(),
+        'localai': installer.detect_media_backend('localai'),
+        'litellm': installer.detect_media_backend('litellm'),
         'openhands': installer.detect_openhands(),
         'paiton_docker': installer.detect_paiton_docker(),
         'strata': installer.detect_strata(),
@@ -10407,6 +12414,7 @@ def hermes_profiles_remove():
         return jsonify({'success': False, 'message': 'invalid profile name'}), 400
     home = Path.home() / '.hermes' / 'profiles' / name
     if not home.is_dir():
+        _HPROF_CACHE['data'] = None  # list was stale (profile already gone)
         return jsonify({'success': False, 'message': 'profile not found'}), 404
     env = _hermes_env()
     env['HERMES_HOME'] = str(Path.home() / '.hermes')  # pin: profiles live under the root home
@@ -10414,7 +12422,9 @@ def hermes_profiles_remove():
         subprocess.run(['hermes', 'profile', 'delete', name, '-y'],
                        capture_output=True, text=True, timeout=60, env=env)
     except Exception as e:
+        _HPROF_CACHE['data'] = None  # state may have changed mid-delete
         return jsonify({'success': False, 'message': f'delete failed: {e}'}), 500
+    _HPROF_CACHE['data'] = None  # force the UI's re-scan to see this deletion
     if home.is_dir():
         return jsonify({'success': False, 'message': f'profile {name} still on disk after delete'}), 500
     return jsonify({'success': True, 'message': f'Profile {name} removed'})
@@ -10467,8 +12477,8 @@ def update_tool():
     """
     body = request.get_json(silent=True) or {}
     kind = body.get('kind')
-    if kind not in ('vllm', 'hermes', 'comfyui', 'lmstudio', 'openviking', 'strata', 'qwen', 'codex', 'aider', 'llamacpp', 'ollama', 'intel', 'opencode', 'openclaw', 'openhands') and kind not in installer.MEDIA_BACKENDS:
-        return jsonify({'success': False, 'message': 'kind must be vllm, hermes, comfyui, lmstudio, openviking, strata, qwen, codex, aider, llamacpp, ollama, intel, opencode, openclaw, or openhands'}), 400
+    if kind not in ('vllm', 'hermes', 'comfyui', 'lmstudio', 'openviking', 'strata', 'qwen', 'codex', 'aider', 'llamacpp', 'ollama', 'intel', 'opencode', 'openclaw', 'openhands', 'guidellm') and kind not in installer.MEDIA_BACKENDS:
+        return jsonify({'success': False, 'message': 'kind must be vllm, hermes, comfyui, lmstudio, openviking, strata, qwen, codex, aider, llamacpp, ollama, intel, opencode, openclaw, openhands, or guidellm'}), 400
     job_id, err = installer.start_update_job(kind, body)
     if err:
         return jsonify({'success': False, 'message': err}), 400
@@ -10629,9 +12639,12 @@ def download_radiance_model():
 
 @app.route('/api/installer/radiance/uninstall', methods=['POST'])
 def uninstall_radiance_endpoint():
-    """Uninstall Radiance: remove all radiance-* containers."""
-    names = installer.uninstall_radiance()
-    return jsonify({'success': True, 'message': f'Removed {len(names)} container(s)', 'containers': names})
+    """Uninstall Radiance: remove radiance containers, image and volumes
+    (model weights kept, message says where)."""
+    success, message = installer.uninstall_radiance()
+    installer._write_uninstall_log('radiance', message)
+    _INSTALLER_STATUS_CACHE.clear()   # badges must reflect it without a reload
+    return jsonify({'success': success, 'message': message})
 
 
 @app.route('/api/installer/comfyui/models', methods=['GET'])
@@ -10748,8 +12761,12 @@ def restart_paiton_endpoint():
 
 @app.route('/api/installer/paiton/uninstall', methods=['POST'])
 def uninstall_paiton_endpoint():
-    """Remove all Paiton containers (stopped and running)."""
-    success, message = installer.uninstall_paiton()
+    """Remove everything Paiton installed: containers, plugin images, cache
+    volumes and the repo clone (opt out of the repo with remove_repo=false)."""
+    body = request.get_json(silent=True) or {}
+    success, message = installer.uninstall_paiton(remove_repo=bool(body.get('remove_repo', True)))
+    installer._write_uninstall_log('paiton', message)
+    _INSTALLER_STATUS_CACHE.clear()   # badges must reflect it without a reload
     return jsonify({'success': success, 'message': message})
 
 
@@ -11030,7 +13047,7 @@ def delete_model_files():
 
 @app.route('/api/installer/uninstall', methods=['POST'])
 def uninstall():
-    """Start an uninstall job. Body: {kind: 'vllm'|'hermes'|'comfyui'|'lmstudio'|'openviking', venv?, remove_venv?, dir?, remove_checkout?, remove_workspace?}.
+    """Start an uninstall job. Body: {kind: 'vllm'|'hermes'|'comfyui'|'lmstudio'|'openviking'|'strata'|'guidellm'|'vcc'|..., venv?, remove_venv?, dir?, remove_checkout?, remove_workspace?, profile?}.
 
     vLLM: pip-uninstalls vLLM from the given venv (optionally removes the venv).
     Hermes: disables the webapp (safe reverse — does not remove the running agent).
@@ -11038,8 +13055,8 @@ def uninstall():
     """
     body = request.get_json(silent=True) or {}
     kind = body.get('kind')
-    if kind not in ('vllm', 'hermes', 'comfyui', 'lmstudio', 'openviking', 'strata', 'qwen', 'codex', 'aider', 'llamacpp', 'ollama', 'intel', 'opencode', 'openclaw', 'openhands') and kind not in installer.MEDIA_BACKENDS:
-        return jsonify({'success': False, 'message': 'kind must be vllm, hermes, comfyui, lmstudio, openviking, strata, qwen, codex, aider, llamacpp, ollama, intel, opencode, openclaw, or openhands'}), 400
+    if kind not in ('vllm', 'hermes', 'comfyui', 'lmstudio', 'openviking', 'strata', 'qwen', 'codex', 'aider', 'llamacpp', 'ollama', 'intel', 'opencode', 'openclaw', 'openhands', 'guidellm', 'vcc') and kind not in installer.MEDIA_BACKENDS:
+        return jsonify({'success': False, 'message': 'kind must be vllm, hermes, comfyui, lmstudio, openviking, strata, qwen, codex, aider, llamacpp, ollama, intel, opencode, openclaw, openhands, guidellm, or vcc'}), 400
     job_id, err = installer.start_uninstall_job(kind, body)
     if err:
         return jsonify({'success': False, 'message': err}), 400
@@ -11157,7 +13174,9 @@ if __name__ == '__main__':
     # Start the service
     default_port = pc.windows_manager_ports()[0] if pc.IS_WINDOWS else 9000
     port = int(os.environ.get('PORT', default_port))
-    host = os.environ.get('HOST', '0.0.0.0')
+    # Windows: the service is expected to serve the LAN (token gate). Linux:
+    # loopback by default; set HOST to open up (see config/security.env).
+    host = os.environ.get('HOST', '0.0.0.0' if pc.IS_WINDOWS else '127.0.0.1')
 
     print("=" * 60)
     print("🚀 LLM Model Manager")
@@ -11198,6 +13217,16 @@ if __name__ == '__main__':
     # the web UI must not wait on it.
     threading.Thread(target=_ensure_shim, daemon=True,
                      name='shim-boot').start()
+
+    # Rolling stack snapshot: one per day on rotation (config/backups/).
+    # Background thread — boot must not wait on disk I/O.
+    threading.Thread(target=_maybe_auto_backup, daemon=True,
+                     name='stack-backup').start()
+
+    # Crash supervisor: restarts dead services (capped), pushes alerts,
+    # and caps oversized service logs. Background thread; silent by default.
+    threading.Thread(target=_watchdog_loop, daemon=True,
+                     name='watchdog').start()
 
     # Production WSGI server. Flask's built-in dev server is single-ish and
     # drops connections under the dashboard's concurrent polling — the known

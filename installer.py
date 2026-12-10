@@ -645,11 +645,14 @@ def detect_paiton_docker():
     # match "paiton" without the trailing hyphen — "paiton-" would never
     # match "paiton_qwen38...".
     rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=paiton', '--format', '{{.Names}}\t{{.Image}}\t{{.Status}}'], timeout=10)
-    lines = [l for l in (txt.strip().splitlines() or []) if l.strip()]
+    # Only parse tab-separated container rows — docker can emit warning lines
+    # without tabs (observed on Windows CI runners), and those used to crash
+    # the unpack below and 500 /api/media/status with it.
+    lines = [l for l in (txt.strip().splitlines() or []) if '\t' in l]
     if lines:
         out['installed'] = True
         for line in lines:
-            name, image, status = (line.split('\t') + [''])[:3]
+            name, image, status = (line.split('\t') + ['', ''])[:3]
             out['models'].append({'name': name, 'image': image.split(':')[0] if ':' in image else image, 'running': 'Up' in status, 'status': status.strip()})
         # Aggregate: running if any is up; detail shows the first model's status.
         out['running'] = any(m['running'] for m in out['models'])
@@ -695,8 +698,10 @@ def stop_paiton():
     """Stop all running Paiton containers. Returns (success, message)."""
     if not shutil.which('docker'):
         return False, 'docker not found'
-    # Stop all running paiton-* containers.
-    rc, txt = _run(['docker', 'ps', '--filter', 'name=paiton-', '--filter', 'status=running', '--format', '{{.Names}}'], timeout=10)
+    # Stop all running paiton containers. Bare 'paiton' filter: launcher
+    # containers are paiton-qwen38 but Add-Service containers are paiton_<slug>
+    # (underscore) — 'paiton-' missed the latter. Same as detect_paiton.
+    rc, txt = _run(['docker', 'ps', '--filter', 'name=paiton', '--filter', 'status=running', '--format', '{{.Names}}'], timeout=10)
     names = [n.strip() for n in (txt.strip().splitlines() or []) if n.strip()]
     if not names:
         return True, 'no running paiton containers'
@@ -705,25 +710,87 @@ def stop_paiton():
     return True, f'stopped {len(names)} container(s): {", ".join(names)}'
 
 
-def uninstall_paiton():
-    """Remove all Paiton containers (stopped and running). Returns (success, message)."""
+def _write_uninstall_log(kind: str, text: str):
+    """Record an uninstall_<kind>_<ts>.log so the installer card can show
+    'Uninstalled: <date>' (latest_installer_log_times picks the newest log
+    per kind; without one the card keeps showing the old 'Installed:' line)."""
+    try:
+        LOG_DIR.mkdir(exist_ok=True)
+        (LOG_DIR / f'uninstall_{kind}_{int(time.time())}.log').write_text(
+            f'# uninstall {kind} - {time.strftime("%Y-%m-%d %H:%M:%S")}\n{text}\n')
+    except OSError:
+        pass
+
+
+def uninstall_paiton(remove_repo=True):
+    """Remove everything Paiton installed: paiton-* containers, every
+    ghcr.io/eliovp/paiton-vllm-plugin image (all tags and digest-pinned
+    entries), paiton-* cache volumes, and — unless remove_repo=False — the
+    plugin repo clone. The clone IS the install, and its model-cache holds
+    the weights Paiton downloaded (tens of GB); the old uninstall removed
+    only containers and left a 40 GB image plus a 37 GB repo behind.
+    Returns (success, message)."""
     if not shutil.which('docker'):
         return False, 'docker not found'
-    # Remove all paiton-* containers.
-    rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=paiton-', '--format', '{{.Names}}'], timeout=10)
-    names = [n.strip() for n in (txt.strip().splitlines() or []) if n.strip()]
-    if not names:
-        return True, 'no paiton containers'
-    for name in names:
+    removed = []
+    # 1) Containers (stopped and running). Bare 'paiton': Add-Service
+    #    containers are paiton_<slug> (underscore) — 'paiton-' missed them,
+    #    and a surviving container pins the image so step 2 rmi fails silently.
+    rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=paiton', '--format', '{{.Names}}'], timeout=10)
+    for name in [n.strip() for n in (txt.strip().splitlines() or []) if n.strip()]:
         _run(['docker', 'rm', '-f', name], timeout=30)
-    return True, f'removed {len(names)} container(s): {", ".join(names)}'
+        removed.append(f'container {name}')
+    # 2) Images — every tag AND digest-pinned entry of the plugin family, by id
+    #    so tagged and untagged copies both go (containers are gone by now, so
+    #    nothing can hold them). -q lists exactly the family's ids.
+    rc, txt = _run(['docker', 'images', 'ghcr.io/eliovp/paiton-vllm-plugin', '-q'], timeout=20)
+    for img_id in [i.strip() for i in (txt.strip().splitlines() or []) if i.strip()]:
+        ok, _ = _run(['docker', 'rmi', img_id], timeout=180)
+        if ok:
+            removed.append(f'image {img_id[:12]}')
+    # 3) Cache volumes created by the launchers (paiton-<model>-cache).
+    rc, txt = _run(['docker', 'volume', 'ls', '--filter', 'name=paiton', '--format', '{{.Name}}'], timeout=10)
+    for vol in [v.strip() for v in (txt.strip().splitlines() or []) if v.strip()]:
+        _run(['docker', 'volume', 'rm', vol], timeout=60)
+        removed.append(f'volume {vol}')
+    # 4) The plugin repo itself (install location; holds model-cache/runtime-cache).
+    if remove_repo:
+        repo = _paiton_repo()
+        if repo.is_dir() and (repo / 'paiton_vllm_plugin').is_dir():
+            try:
+                shutil.rmtree(repo)
+                removed.append(f'repo {repo}')
+            except OSError as e:
+                # Containers run as root and leave root-owned files in the
+                # mounted cache dirs — a plain user rmtree then hits EACCES
+                # partway. Report what DID go and hand over the one command
+                # that finishes it, instead of a bare errno.
+                cmd = f"sudo rm -rf '{repo}'"
+                hint = f' — repo files are root-owned (Docker wrote them); finish with: {cmd}' if isinstance(e, PermissionError) else f' — repo removal failed: {e}'
+                detail = ', '.join(removed) or 'nothing'
+                return False, f'removed {detail}{hint}'
+    # 4b) Weight caches install_paiton.sh creates outside the repo
+    #     (~/.cache/paiton-<model>, ~/.cache/paiton-hf-venv). Repo removal
+    #     already wipes the in-repo model-cache, so these are the same class
+    #     of artifact — leaving them meant "uninstall" still ate tens of GB.
+    cache_root = Path(os.path.expanduser('~/.cache'))
+    for d in cache_root.glob('paiton-*'):
+        if d.is_dir():
+            try:
+                shutil.rmtree(d)
+                removed.append(f'cache {d}')
+            except OSError:
+                pass
+    if not removed:
+        return True, 'nothing to remove'
+    return True, f'removed {len(removed)}: ' + ', '.join(removed)
 
 
 def restart_paiton():
     """Restart all running Paiton containers (stop + start). Returns (success, message)."""
     if not shutil.which('docker'):
         return False, 'docker not found'
-    rc, txt = _run(['docker', 'ps', '--filter', 'name=paiton-', '--filter', 'status=running', '--format', '{{.Names}}'], timeout=10)
+    rc, txt = _run(['docker', 'ps', '--filter', 'name=paiton', '--filter', 'status=running', '--format', '{{.Names}}'], timeout=10)
     names = [n.strip() for n in (txt.strip().splitlines() or []) if n.strip()]
     if not names:
         return True, 'no running paiton containers'
@@ -904,7 +971,7 @@ def detect_strata():
         except Exception:
             pass
     # containers (running or stopped)
-    rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=strata-', '--format', '{{.Names}}\t{{.Status}}'], timeout=10)
+    rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=strata', '--format', '{{.Names}}\t{{.Status}}'], timeout=10)
     lines = [l for l in (txt.strip().splitlines() or []) if l.strip()]
     for line in lines:
         name, status = (line.split('\t') + [''])[:2]
@@ -958,7 +1025,7 @@ def detect_radiance():
         if txt.strip():
             out['installed_at'] = _iso_docker_created(txt.strip())
     # containers (running or stopped)
-    rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=radiance-', '--format', '{{.Names}}\t{{.Status}}'], timeout=10)
+    rc, txt = _run(['docker', 'ps', '-a', '--filter', 'name=radiance', '--format', '{{.Names}}\t{{.Status}}'], timeout=10)
     lines = [l for l in (txt.strip().splitlines() or []) if l.strip()]
     for line in lines:
         name, status = (line.split('\t') + [''])[:2]
@@ -3060,12 +3127,51 @@ def start_radiance_download_job(params):
 
 
 def uninstall_radiance():
-    """Uninstall Radiance: remove all radiance-* containers."""
-    containers = _run(['docker', 'ps', '-a', '--filter', 'name=radiance-', '--format', '{{.Names}}'], timeout=10)
-    names = [l for l in (containers[1].strip().splitlines() or []) if l.strip()]
-    for name in names:
+    """Uninstall Radiance: remove all radiance containers, the
+    stilldeadcode/radiance image (every tag) and radiance volumes. The old
+    version removed only containers (and its 'radiance-' name filter never even
+    matched the real underscore container names, so the image was pinned by the
+    leftover container and survived too). Model weights are user data and stay
+    (same policy as the media uninstallers) — the message says where they are.
+    Returns (success, message).
+    """
+    names = []
+    # 'radiance' not 'radiance-' — containers are named radiance_<model>
+    containers = _run(['docker', 'ps', '-a', '--filter', 'name=radiance', '--format', '{{.Names}}'], timeout=10)
+    for name in [l for l in (containers[1].strip().splitlines() or []) if l.strip()]:
         _run(['docker', 'rm', '-f', name], timeout=30)
-    return names
+        names.append(name)
+    images = 0
+    # Sweep every radiance image the stack ever used: stilldeadcode/radiance
+    # (current) and stilldeadcode/vllm-radiance (legacy, what old containers
+    # ran from). Match on repo so digest copies go too.
+    rc, txt = _run(['docker', 'images', '--format', '{{.Repository}} {{.ID}}'], timeout=20)
+    for line in (txt.strip().splitlines() or []):
+        parts = line.split(' ', 1)
+        if len(parts) != 2:
+            continue
+        repo, img_id = parts
+        if repo.startswith('stilldeadcode/') and 'radiance' in repo:
+            rc2, _ = _run(['docker', 'rmi', img_id], timeout=180)
+            if rc2 == 0:
+                images += 1
+    vols = 0
+    rc, txt = _run(['docker', 'volume', 'ls', '--filter', 'name=radiance', '--format', '{{.Name}}'], timeout=10)
+    for vol in [v.strip() for v in (txt.strip().splitlines() or []) if v.strip()]:
+        _run(['docker', 'volume', 'rm', vol], timeout=60)
+        vols += 1
+    parts = []
+    if names:
+        parts.append(f'{len(names)} container(s)')
+    if images:
+        parts.append(f'{images} image(s)')
+    if vols:
+        parts.append(f'{vols} volume(s)')
+    msg = 'removed ' + ', '.join(parts) if parts else 'nothing to remove'
+    weights = Path.home() / 'radiance'
+    if weights.is_dir():
+        msg += f' — model weights kept in {weights} (delete manually to free the disk)'
+    return True, msg
 
 
 def start_uninstall_job(kind, params):
@@ -3123,6 +3229,9 @@ def start_uninstall_job(kind, params):
         profile = (params.get('profile') or '').strip()
         remove_workspace = 'true' if params.get('remove_workspace') else 'false'
         cmd = ['bash', str(SCRIPTS_DIR / 'uninstall_openviking.sh'), profile, remove_workspace]
+    elif kind == 'vcc':
+        profile = (params.get('profile') or '').strip()
+        cmd = ['bash', str(SCRIPTS_DIR / 'uninstall_vcc.sh'), profile]
     elif kind == 'strata':
         cmd = ['bash', str(SCRIPTS_DIR / 'uninstall_strata.sh')]
     elif kind == 'qwen':
@@ -3750,6 +3859,15 @@ MEDIA_BACKENDS = {
         'dir': '~/localai', 'port': 8081, 'ui': True,
         'note': 'OpenAI-compatible all-rounder — LLMs, whisper, TTS and '
                 'diffusion from its model gallery. Web UI on :8081.',
+    },
+    'litellm': {
+        'gpus': {'nvidia': 'yes', 'amd': 'yes', 'intel': 'yes', 'cpu': 'yes'},
+        'name': 'LiteLLM Gateway', 'kind': 'llm',
+        'url': 'https://github.com/BerriAI/litellm',
+        'dir': '~/litellm', 'port': 4000, 'ui': True,
+        'note': 'One OpenAI-compatible URL in front of every Manager service '
+                'and cloud endpoint: local-first routing, cloud fallback, and '
+                '/v1/messages + /v1/responses translation. On :4000.',
     },
     'acestep': {
         'gpus': {'nvidia': 'yes', 'amd': 'yes', 'intel': 'partial', 'cpu': 'partial'},
@@ -4457,6 +4575,34 @@ def media_model_adopt(slug, model_slug):
             'message': f'Linked {len(linked)} file(s) from existing downloads — no re-download.'}
 
 
+_MEDIA_VER_MEMO = {}  # str(tell) -> (launcher mtime, parsed version)
+
+
+def _cli_version(tell, timeout=25):
+    """`tell --version` parsed. Heavyweight Python CLIs (litellm imports the
+    world: ~6s cold) make every installer/status recompute crawl, and the
+    version only changes when the launcher itself changes — install/update
+    recreates the venv (new mtime), uninstall deletes it (never consulted).
+    Memoize keyed by launcher path + mtime."""
+    try:
+        mt = tell.stat().st_mtime
+    except OSError:
+        mt = 0.0
+    hit = _MEDIA_VER_MEMO.get(str(tell))
+    if hit and hit[0] == mt:
+        return hit[1]
+    ver = None
+    try:
+        _, vtxt = _run([str(tell), '--version'], timeout=timeout)
+        m = re.search(r'(\d+(?:\.\d+)+)', vtxt or '')
+        ver = m.group(1) if m else None
+    except Exception:
+        pass
+    if ver:  # never cache a failed probe — a transient timeout must retry next time
+        _MEDIA_VER_MEMO[str(tell)] = (mt, ver)
+    return ver
+
+
 def detect_media_backend(slug):
     """Installed? per backend — each has its own tell."""
     d = Path(os.path.expanduser(MEDIA_BACKENDS[slug]['dir']))
@@ -4467,6 +4613,7 @@ def detect_media_backend(slug):
         'acestep': d / '.venv' / 'bin' / 'acestep',
         'diffrhythm': d / 'infer' / 'infer.py',
         'localai': d / 'local-ai',
+        'litellm': d / 'venv' / 'bin' / 'litellm',
         'musicgpt': d / 'musicgpt',
         'sglang': d / '.venv' / 'bin' / 'sglang',
         'tensorrt': d / '.venv' / 'bin' / 'trtllm-serve',
@@ -4492,6 +4639,10 @@ def detect_media_backend(slug):
     if tell and tell.exists():
         out['installed'] = True
         out['detail'] = str(tell)
+        if slug == 'litellm':
+            # version comes from the CLI itself (pip install, no git checkout);
+            # memoized because litellm --version cold-starts ~6s
+            out['version'] = _cli_version(tell)
         if (d / '.git').exists():
             try:
                 _, vtxt = _run(['git', '-C', str(d), 'describe', '--tags', '--always'], timeout=10)
@@ -4765,6 +4916,7 @@ MEDIA_PROCESS_TELL = {
     'wangp': ('wgp.py',),
     'acestep': ('acestep',),
     'localai': ('local-ai',),
+    'litellm': ('litellm',),
     'musicgpt': ('musicgpt',),
     'fugue': ('fugue', 'Fugue'),
     'sglang': ('sglang serve', 'sglang.launch_server'),
@@ -5417,16 +5569,20 @@ def tail_job_log(job_id, lines=200):
 # (plus a model-download variant). The Logs button on each card lists the most
 # recent of these so users can review the last install/update/uninstall.
 _INSTALLER_LOG_PATTERNS = {
-    'paiton': r'^paiton(?:_(download))?_(\d+)\.log$',
-    'strata': r'^strata(?:_(download))?_(\d+)\.log$',
-    'radiance': r'^radiance(?:_(dl))?_(\d+)\.log$',
+    'paiton': r'^(?:paiton(?:_(download))?|uninstall_paiton)_(\d+)\.log$',
+    'strata': r'^(?:strata(?:_(download))?|uninstall_strata)_(\d+)\.log$',
+    'radiance': r'^(?:radiance(?:_(dl))?|uninstall_radiance)_(\d+)\.log$',
 }
 
 # Every installer card kind (for the "Updated:" date line + last-logs endpoint).
+# Media/gateway slugs included: their uninstalls run as jobs and write
+# uninstall_<slug> logs, so the cards can show "Uninstalled: <date>" too.
 _LAST_LOG_KINDS = (
     'vllm', 'paiton', 'radiance', 'lmstudio', 'llamacpp', 'ollama', 'strata',
     'hermes', 'openviking', 'vcc', 'comfyui', 'guidellm', 'intel', 'qwen', 'codex', 'aider',
-    'opencode', 'openclaw', 'openhands',
+    'opencode', 'openclaw', 'openhands', 'localai', 'litellm',
+    'invokeai', 'wangp', 'fugue', 'acestep', 'diffrhythm', 'musicgpt',
+    'sglang', 'tensorrt', 'koboldcpp', 'llamafile', 'basalt',
 )
 
 
@@ -5459,9 +5615,11 @@ def latest_installer_log_times():
                     except OSError:
                         continue
                     if latest[kind] is None or mt > latest[kind]['ts']:
-                        # paiton/strata/radiance log names carry no action
-                        # word — downloads are part of the install, so "install"
-                        latest[kind] = {'ts': mt, 'action': 'install'}
+                        # paiton/strata/radiance log names carry the action
+                        # only in the uninstall_ prefix; installs and
+                        # downloads both count as "install"
+                        act = 'uninstall' if f.name.startswith('uninstall_') else 'install'
+                        latest[kind] = {'ts': mt, 'action': act}
                     break
             else:
                 for kind, rx in generic_rx.items():
@@ -5497,7 +5655,7 @@ def list_installer_logs(kind, limit=10):
                 st = f.stat()
             except OSError:
                 continue
-            op = m.group(1) or 'install'
+            op = 'uninstall' if f.name.startswith('uninstall_') else (m.group(1) or 'install')
             entries.append({
                 'file': f.name,
                 'action': 'download' if op in ('download', 'dl') else op,

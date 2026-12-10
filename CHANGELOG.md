@@ -2,6 +2,780 @@
 
 Notable changes to LLM-Manager. Newest first.
 
+# [0.5.432] - 2026-12-09
+
+# Fixed
+- **Web UI tabs follow the dashboard theme.** The frontend now tags every
+  opened UI's URL with `theme=dark|light` (inside webapp launch links'
+  query fragment, or as a plain param for service URLs like ComfyUI), and
+  Qt tab views paint the dashboard's dark canvas pre-paint — no white
+  flash. Reaching the WebUI itself needed more: QtWebEngine always reports
+  `prefers-color-scheme: light`, and the WebUI derives its theme from
+  `matchMedia`, so tabs opened from a dark dashboard stayed white. gui.py
+  now injects a DocumentCreation script into dark-opened tabs that spoofs
+  the scheme (and pre-applies `.dark`) before any page JS runs. Verified
+  end to end over CDP: dashboard dark -> Web UI tab `cls=dark`,
+  `bg rgb(13,17,23)` (the webui's own dark canvas, not a forced recolor).
+
+# [0.5.430] - 2026-12-09
+- **AppImage GUI diagnostics**: every `[gui]` line (tab bar installed?
+  tabify failed? which open path ran?) now also lands in
+  `~/.local/share/llm-manager/logs/gui.log` — from a desktop-launch there is
+  no terminal, and pop-out reports need to show what the window actually did.
+  The self-test hook now drives the REAL surface a button uses
+  (`window.pywebview.api.open_webui` via evaluate_js), not the launcher
+  directly, so bridge-injection failures can no longer hide.
+- Note: `AppRun gui` runs the payload's gui.py from
+  `~/.local/share/llm-manager/app/`, synced by the stamp check on every
+  launch — a window opened from a pre-tabs payload keeps pop-out behaviour
+  until the AppImage is relaunched after the sync (0.5.429 reports).
+  **Fixed**: `do_gui` now always calls `sync_payload` — when a Manager was
+  already serving, `do_start` (the only other sync point on that path) was
+  skipped, so the window ran the PREVIOUS version's gui.py forever. This is
+  why 0.5.429's tabs "still popped out" while attached to a running service.
+
+# [0.5.429] - 2026-12-09
+- **AppImage: in-window tabs instead of pop-out windows.** Every open-UI
+  button (Chat → Web UI, ComfyUI, service UIs) now opens a real Qt tab at
+  the top of the AppImage window instead of a separate window: tab 0 is
+  the permanent, non-closable Manager dashboard; web tabs are closable,
+  one per host, and switching keeps their sessions alive (hidden QtWebEngine
+  views stay loaded). This replaces the extra-window fallback from 0.5.428
+  inside the AppImage; in a plain browser the buttons still open new tabs.
+  The Hermes webapp cannot be embedded as an in-page iframe (it serves
+  frame-ancestors 'none'), so the tabs are native Qt views, not iframes.
+  Falls back to the old extra-window behavior if the tab bar cannot be
+  installed. Fixed on the way: the QApplication created for native-popup
+  styling was garbage-collected, killing its thread event dispatcher (and
+  with it any QTimer from the page bridge) — it is now kept referenced.
+
+# [0.5.428] - 2026-12-09
+- **Chat tab → Hermes Web UI button.** A "Web UI" button next to the model
+  picker mints a sign-in link for the Hermes Web UI bound to the selected
+  card's profile (/api/hermes/webapp-link?service= or ?cloud=) and opens it.
+  That web UI carries full conversation tracking — every Hermes session for
+  the profile, grouped by profile, resumable (including Chat-tab agent
+  sessions, which appear as lmgr-*). In a browser it opens a new tab; inside
+  the AppImage it opens as an extra window of the app (same bridge as every
+  other open-UI button).
+
+# [0.5.427] - 2026-12-09
+- **Chat tab service chats now run through the Hermes agent.** A service card
+  whose chat harness is Hermes (the default) routes Chat-tab messages through
+  that card's bound Hermes profile: memory (OpenViking when configured),
+  skills and tools — instead of the bare engine, which honestly has none.
+  The profile is bound to the card's endpoint, so the loaded model still
+  answers. Conversation continuity via named Hermes sessions (--continue
+  lmgr-<conv-id>): only the newest message travels per turn. agent:false in
+  the request body still gets the raw engine proxy; cloud and non-Hermes
+  harnesses are unchanged (raw). Turns are capped at 400s.
+
+# [0.5.426] - 2026-12-09
+- Chat model picker is now a proper control: 36px trigger, 13px text, wide
+  dropdown (340px min) with roomy option rows (CustomSelect gains
+  itemClassName).
+- Chat auto-selects: opening the tab with no conversation creates one on
+  the first available target — running services rank above cloud, so the
+  loaded model wins. If a conversation's target vanishes (service stopped,
+  endpoint removed), it retargets to what IS loaded instead of dead-ending.
+
+# [0.5.425] - 2026-12-09
+- AppImage **auto-attaches**: if an installed Manager is already serving
+  (default probe :9000, list: MANAGER_PROBE_PORTS), the portable app proxies
+  to it instead of starting its own empty backend; with none running it owns
+  its own backend and unloads it on exit, as before. ports.env API_URL still
+  overrides: another URL, or this instance's own port to force standalone.
+  `ports` keeps an explicit API_URL; service install forces its own backend.
+- Fixed: is_up() called a never-defined running_pids, so every GUI run
+  believed it had started the stack — and stopped a running one on window
+  close. do_start now reports STARTED and only the GUI-started stack is
+  stopped with the window. stop says "attached Manager left running"
+  instead of claiming it unloaded the attached Manager's models.
+
+# [0.5.424] - 2026-12-09
+- AppImage attach mode reports the truth: `start` prints the attached
+  API_URL instead of the private port, and `status` no longer claims
+  "backend: stopped" when attached (its pid check was also broken —
+  `$1` in a loop resolved to no pidfile, so it never saw a live backend).
+
+# [0.5.423] - 2026-12-09
+- Chat is no longer blocked when the portable app and the installed Manager
+  coexist: the origin wall now accepts **any loopback dashboard port**
+  (:3000, :3100, ...). DNS rebinding stays blocked by the Host wall; the
+  token wall is unchanged. Non-loopback origins must still match the
+  dashboard port exactly.
+- The AppImage can attach to an already-running Manager instead of serving
+  an empty private one: write `API_URL=http://127.0.0.1:9000` into
+  `~/.local/share/llm-manager/ports.env` and the portable frontend proxies
+  to that backend, skipping its own (one source of truth for services).
+
+# [0.5.422] - 2026-12-09
+- AppImage Chat/API fix (real cause of 0.5.421's attempt): Next standalone
+  **never** re-evaluates next.config at startup — `/api` rewrites are frozen
+  in `routes-manifest.json` at build time (default `localhost:9000`), so the
+  AppImage dashboard proxied every API call to a foreign :9000 backend
+  ("Chat: blocked"). AppRun now repoints the manifest at the AppImage's own
+  backend port on every launch.
+- AppImage frontend packaging fix: the Next **standalone** server re-evaluates
+  `next.config.ts` at startup only when the file sits beside `server.js` — the
+  build script now copies it into `.next/standalone/`. Before this, the `/api`
+  rewrite was frozen at BUILD time to `http://localhost:9000`, so an AppImage
+  dashboard proxied every API call to whatever foreign backend held port 9000
+  (hitting the dashboard Origin wall -> "Chat: blocked"), never reaching the
+  AppImage's own backend on its port.
+
+# [0.5.420] - 2026-12-09
+
+## Added
+- **In-app web UI windows (AppImage GUI).** Every "open UI" action — ComfyUI,
+  Radiance, Paiton backends, running service rows in the sidebar, Hermes chat
+  webapps and the Hermes Web UI button — now opens the page as an EXTRA
+  WINDOW OF THE APP instead of deferring to an external browser. The GUI
+  exposes a js_api bridge (`open_webui`); the frontend helper routes through
+  it when present and behaves exactly as before in a real browser. Only
+  loopback (or the dashboard's own host) may be opened; remote and
+  `javascript:` targets are refused.
+  - Qt ordering trap found during testing: `QtWebEngineWidgets` must be
+    imported BEFORE any QCoreApplication exists — gui.py now imports it at
+    module level (the styling path creates the QApplication first, which
+    made a late import raise and silently downgrade the bridge).
+  - js_api calls arrive on pywebview's HTTP thread; window creation is
+    marshalled to the Qt main thread with a queued-connection invoke
+    (same worker-thread trap as the v0.5.417 popup fix).
+
+# [0.5.419] - 2026-12-09
+### Fixed — AppImage GUI locked out of its own API ("Browser origin is not the Manager dashboard")
+- The security gate hardcoded the dashboard port as 3000, but the AppImage
+  serves on 3100 — so the GUI window's own Origin header failed the wall and
+  chats (and any browser-Origin call) got 403. The gate (origin, host, CORS)
+  now uses the dashboard port this instance actually runs (`LLM_MANAGER_DASHBOARD_PORT`,
+  set by the AppImage launcher/units; production stays 3000).
+- Verified: GUI origin now passes (200), foreign hosts and wrong ports still
+  rejected (403), CLI calls unaffected.
+
+# [0.5.418] - 2026-12-09
+### Fixed — every dropdown is now themed, everywhere
+- **All native `<select>` elements replaced with a shared `CustomSelect`**
+  (22 across service detail, add-service dialog, installer, cloud card, chat
+  tab, charts): native option popups are painted by the browser itself —
+  white box, tiny text — in both Chrome and the AppImage's QtWebEngine, no
+  matter what CSS says. CustomSelect is the themed listbox pattern the
+  installer log picker already proved: themed popover, proper-size items,
+  disabled/grouped options, keyboard Escape.
+- Also: `color-scheme: dark|light` now declared per theme (darkens native
+  scrollbars/date/number controls too), and the AppImage GUI installs a dark
+  Qt palette + stylesheet for real Qt chrome (context menus).
+
+## [0.5.417] - 2026-12-09
+### Fixed — the dropdown styling now actually applies
+- The v0.5.416 fix was a silent no-op: pywebview runs its startup callback on
+  a **worker thread**, and Qt calls (or QTimers) started there never run.
+  `_style_qt_chrome()` now runs on the **main thread** before the window is
+  created — pywebview's Qt backend reuses the existing `QApplication`, so the
+  Fusion style + dark QSS are in place before any popup can appear.
+- Verified headlessly: the shipped QSS rendered a 274×172 dark menu
+  (background exactly #26262e) with light readable items, grayed disabled
+  rows, separators and a submenu arrow, using the AppImage's own Qt engine.
+
+## [0.5.416] - 2026-12-09
+### Fixed — readable dropdowns inside the AppImage window
+- QtWebEngine renders `<select>` popups, right-click menus and tooltips with
+  **Qt widgets, not page CSS** — so the dashboard's theme never reached them
+  and pickers (GPU selectors, installer lists…) appeared as tiny text in a
+  black box on a white frame. The window now applies an app-wide Qt
+  stylesheet at startup (Fusion style, dark menus, comfortable 14px items):
+  one fix covers every native popup in the app. HTML dropdowns (Radix) were
+  never affected.
+
+## [0.5.415] - 2026-12-09
+### Added — a Chat tab: chat inside the dashboard itself
+- **Dashboard | Chat tabs at the top of the page.** The Chat tab talks to
+  running model services and saved cloud endpoints through a new backend
+  proxy (`POST /api/chat`): pick a target, type, get an answer — in the
+  same window. In the AppImage that makes chatting fully self-contained:
+  no harness, no second browser tab, the API key never reaches the browser.
+  Conversations persist in the browser's local storage.
+- **Model ids resolve from the engine** (`/v1/models`) when a card's
+  display name differs from the id the engine actually serves
+  ("Qwen3.8-Flash-Next IQ3_S" vs `qwen3.8-flash-next-iq3_s`) — the
+  mismatch used to be an un-actionable 404.
+- Chat requests go through the shim-aware port (`_service_api_port`) like
+  every other chat path, so the Throughput card counts Chat-tab tokens too.
+
+## [0.5.414] - 2026-12-09
+### Changed — the AppImage is a self-contained system: own ports, owns its models
+- **Default ports are now 9100 (API) / 3100 (dashboard)** for the AppImage, so
+  it can run side by side with a classic 9000/3000 install out of the box —
+  no clash, no setup. `ports <bp> <fp>` still overrides.
+- **When the AppImage's Manager dies, its models die with it**: stopping it
+  (window close, `stop`, `systemctl stop`) unloads every model service,
+  docker container and venv process it manages before exiting. The classic
+  install keeps its long-standing behavior (models survive a backend
+  restart/upgrade); the AppImage opts in via `LLM_MANAGER_CHILD_CARE=1`.
+- `stop` now waits for the unload to finish and reports it
+  ("model services and containers unloaded"); systemd gives the backend a
+  45s budget (`TimeoutStopSec`) so docker stop scripts finish first.
+
+## [0.5.413] - 2026-12-09
+### Added — the AppImage is its own installer (first-launch question)
+- The first desktop launch asks **once**: *install as services* (starts at
+  login, identical to the repo install), *menu + autostart* (app-menu icon +
+  window at login, stays portable — points at the AppImage file itself), or
+  *just run*. No repo, no `build_appimage.sh`, nothing else to download.
+- Headless launches are never interrupted; `LLM_MANAGER_FIRST_RUN=run|autostart|service`
+  answers for scripts/CI. The question appears after the one-time engine
+  download, only on a real desktop session.
+
+## [0.5.412] - 2026-12-09
+### Changed — the AppImage now defaults to the window app
+- Bare `./LLM-Manager-x86_64.AppImage` opens the dashboard **window** when a
+  desktop session exists; on a headless machine it starts in the background
+  exactly as before (message says so).
+- `start` still means headless on purpose; `gui` always forces the window.
+- If the window can't open (missing libraries), the Manager now **stays
+  running** and prints the browser URL, instead of being stopped.
+
+## [0.5.411] - 2026-12-09
+### Added — `gui` command: the dashboard in a native window
+- `./LLM-Manager-x86_64.AppImage gui` opens the existing dashboard in a real
+  OS window (pywebview + Qt WebEngine) — the actual UI, not a second
+  implementation, so every feature and language always matches.
+- The window engine downloads once on first use into the data home
+  (~130 MB); the base AppImage stays lean. If it can't install, the web UI
+  keeps working normally.
+- Closing the window stops the Manager **only if `gui` started it**; if it was
+  already running (service or `start`), closing the window just closes it.
+- Double-clicking the AppImage now opens this window.
+
+## [0.5.410] - 2026-12-09
+### Added — `ports` command for the AppImage
+- `./LLM-Manager-x86_64.AppImage ports <backend> <frontend>` saves a permanent
+  port pair (e.g. `ports 9100 3100`) in the data home, so the AppImage can run
+  **alongside** the service install instead of clashing on 9000/3000. Real
+  env vars (`PORT`/`FPORT`) still override saved values.
+
+## [0.5.409] - 2026-12-09
+### Added — AppImage packaging (one portable file)
+- **`scripts/build_appimage.sh`** builds `dist/LLM-Manager-x86_64.AppImage`: the
+  bundle carries its own relocatable CPython (pinned deps installed as
+  manylinux wheels) and Node LTS binary, so it runs on any x86_64 Linux with no
+  Python/Node install at all. The payload is `git archive HEAD` — machine-local
+  config never ships — and GPU/backend detection stays runtime, nothing
+  hardware-specific is baked in.
+- **`scripts/appimage/AppRun`** — first run mirrors the read-only payload to
+  `~/.local/share/llm-manager` (config + logs live there and survive AppImage
+  upgrades), then runs the same backend+frontend pair the systemd units run.
+  Commands: `start | stop | status | logs | install-service | uninstall-service`
+  (ports via `PORT`/`FPORT`). `install-service` converts to boot-starting
+  user services, exactly like `setup.sh` does.
+- Verified end-to-end in an isolated data home on alternate ports: start →
+  dashboard + API 200 (direct and via the frontend proxy) → idempotent
+  re-start → clean stop with model services left untouched.
+
+## [0.5.408] - 2026-12-09
+### Fixed — the dashboard hitched at boot while the VPN was still down
+- **Cloud probing is now opt-in.** Opening the dashboard used to auto-probe
+saved Cloud endpoints (the card's mount effect fired a health check at once).
+The probe's `urlopen` timeout covers connect + read but NOT the DNS lookup,
+so with the VPN not up yet the provider lookup (e.g. Google) pinned a web
+worker far past the timeout and the whole page crawled. The Cloud card now
+shows a gray `not checked` dot until you hit the new **Connect** button, the
+header refresh, add an endpoint, or Launch chat (backend pre-flight) —
+nothing contacts a cloud provider at boot or while polling.
+- **Backend probes are hard-bounded** (`CLOUD_PROBE_TIMEOUT` = 8 s): the
+request runs on a bounded daemon thread, so even a hung resolver answers
+`timed out — network/DNS unresponsive (VPN not up yet?)` in 8 s. In-flight
+probes dedupe per endpoint (button-mashing can't stack hung threads).
+- Regression tests: lazy list (routes work with probing exploded), bounded
+timeout against a hung provider, in-flight dedupe (`tests/test_cloud.py`).
+
+## [0.5.407] - 2026-12-09
+### Fixed — every uninstaller audited against its own installer; four leaks closed
+- **Strata could never uninstall** (same bug class as the earlier radiance
+`name=radiance-` filter): the container filter was `name=strata-` but service
+containers are `strata_<slug>` (underscore). Containers survived, pinned the
+image so `rmi` silently failed, and the card kept showing Installed. Fixed,
+and the per-service `strata-data-*` volumes — which nothing ever removed —
+are now swept too. The uninstall log now names the kept model packs
+(`~/Documents/Strata`, policy: model data is never auto-deleted).
+- **Guidellm's Update/Uninstall buttons always 400'd** — the job branches
+existed but both route whitelists omitted the kind.
+- **LM Studio uninstall left its metrics collector running**: install enables
+`lmstudio-metrics-collector.service`; uninstall now disables + removes the
+unit and the `~/.lmstudio/mcp.json` bridge it writes. Intel uninstall now
+removes the `~/.livebench` checkout+venv (~1 GB); Paiton now removes the
+`~/.cache/paiton-*` weight caches install downloads outside the repo.
+- **Added: Hermes VCC uninstall** — install left two artifacts (the
+`hermes-vcc-engine` plugin + `context.engine=vcc`) and nothing reversed them.
+`POST /api/installer/uninstall {kind:'vcc'}` → engine back to `compressor`,
+plugin removed, profile/session data untouched.
+- Seven new tests in `tests/test_uninstall_completeness.py` pin each fix
+(bare-substring container filters, volume sweeps, route whitelists).
+
+## [0.5.406] - 2026-12-09
+### Fixed — uninstalled engines lingered; dashboard polls were slow
+- **Radiance/Paiton vanished everywhere after uninstall — except two
+spots**: the sidebar Media chats rows and the media card's engine dropdown
+were built from static catalogs, not install state. `/api/media/status` now
+reports `radiance.installed` / `paiton_installed` (container presence counts
+— a stale-but-up container still shows a Stop), and both UI spots gate on it.
+A saved engine choice that points at a removed engine now falls back to
+ComfyUI instead of showing a phantom card.
+- **Frontend slowness**: `litellm --version` cold-starts ~6s (it imports the
+world) and ran on every installer-status recompute (30s TTL + every job
+end). The parsed version is now memoized by launcher path+mtime — cold
+recompute dropped ~8.7s → ~2.1s; failed probes are never cached.
+- Two new tests pin the media-status installed flags (uninstalled=false,
+running=true).
+
+## [0.5.405] - 2026-12-09
+### Added — ComfyUI can start on both cards
+- **The media card's GPU picker now offers "Both cards · split per node"
+for ComfyUI** (the two-GPU start was Radiance's tensor-parallel only).
+`POST /api/comfyui/start` takes `{"gpu": [0, 1]}` — both cards become
+visible to one ComfyUI process (HIP/CUDA_VISIBLE_DEVICES list), the
+lowest index is the primary device, and nodes with a **device input**
+(ComfyUI-GGUF loaders, MultiGPU-style packs — the GGUF one is installed
+here) pin a workflow's sections to either card. That's how a workflow
+spreads over both cards when one card's VRAM is not enough.
+- **No `--multi-gpu` flag is passed, deliberately**: ComfyUI core has no
+such argument and its argparse dies on unknown flags (checked against the
+Dec-08 install) — device visibility alone enables the split.
+- New tests pin the list handling, the env list, and the no-extra-flag
+rule; the old single-int body is unchanged.
+
+## [0.5.404] - 2026-12-09
+### Fixed
+- **Model Map double-counted one model as ~161 GB.** The store→disk name
+  matcher split `IQ3_S` into `iq3`+`s` and `IQ3_XXS` into `iq3`+`xxs`, so
+  the quant guard ('iq3' == 'iq3') let the *un-downloaded* IQ3_XXS catalog
+  row claim the IQ3_S file (its catalog row is listed first). The map then
+  showed a bogus managed row AND an orphan file row for the same 78 GB.
+  Quant labels now merge into one token (`iq3s`/`iq3xxs`/`q4km`) before
+  matching, so variants can never claim each other's files; the merged row
+  reports the scanner's GiB size, so every row uses one unit. The matcher
+  ladder (A-D) was extracted from the route into `_mm_match` — it was
+  untestable nested in the view — with a regression test that replays the
+  live catalog order (tests/test_model_map_match.py).
+
+## [2026-12-09]
+
+### Fixed — Radiance uninstall never actually uninstalled
+- **Two independent bugs, one symptom (the card stayed "Installed" forever).**
+  (1) The installer's Uninstall removed nothing for docker-kind backends:
+  `_MEDIA_KINDS` only listed 'apptainer', so Radiance (kind docker) fell
+  through the uninstaller doing nothing at all. (2) `uninstall_radiance()`
+  filtered containers with `name=radiance-` (dash) while the real names are
+  `radiance_<model>` (underscore) — it matched nothing, so the leftover
+  container pinned the image and the card kept detecting as installed.
+  Detection and uninstall now filter plain `name=radiance`, the sweep covers
+  every `stilldeadcode/*radiance*` image repo by repository (so digest
+  copies and the legacy `vllm-radiance` image old containers ran from are
+  removed too) plus `radiance*` volumes, and the message reports what went
+  and where the kept model weights live. Verified live: real
+  container+image swept, `docker ps -a | grep -ci radiance` → 0,
+  re-detect → not installed.
+- **"Uninstalled: <date>" now available on every backend/frontend card** —
+  media/gateway kinds (LocalAI, LiteLLM, InvokeAI, WAN-P, Fugue, ACE-Step,
+  DiffRhythm, MusicGPT, SGLang, TensorRT-LLM, KoboldCpp, llamafile, Basalt)
+  were missing from the last-log kind list, so their cards could never show
+  the note even though their uninstalls wrote logs.
+
+### Fixed — installer UI freshness
+- **Cards now say "Uninstalled: <date>" after a removal** — Paiton, Radiance and
+  Strata uninstalls wrote no uninstall log, so their date line kept showing the
+  old "Installed: <date>" forever. Those uninstalls now write an
+  `uninstall_<kind>` log (also listed under the Logs button), their log patterns
+  match it, and the endpoints clear the cached status snapshot so the
+  Installed/Not-installed badge and the date line both change with no reload.
+- **Installed/Not-installed badges flip the moment an install/uninstall/update
+  finishes** — no more page reload waiting for the next status poll. Every
+  installer job completion (including jobs lost to a backend restart), the
+  Radiance uninstall and the Paiton uninstall now trigger an immediate
+  re-detection of installer status.
+
+### Fixed — uninstall completeness (Paiton / Radiance)
+- **Paiton uninstall now wipes everything.** It removed only containers and
+  left a 40 GB plugin image, `paiton-*` cache volumes and the 37 GB repo
+  clone (whose `model-cache/` holds multi-GB downloaded weights) behind on
+  real machines. The uninstall now goes: containers → every image tag and
+  digest-pinned copy of the plugin family (rmi by id, `-q`) → cache volumes
+  → the repo clone itself. Pass `remove_repo: false` to the uninstall API to
+  keep the repo/weights; the confirm dialog (all 9 languages) now states
+  exactly what is about to be deleted.
+- **Radiance uninstall also removes the Docker image and radiance-\*
+  volumes** — previously containers only, leaving `stilldeadcode/radiance`
+  behind. Downloaded models are still kept (user data, unchanged policy).
+- README uninstall section: a **Paiton** line was missing entirely; the
+  Radiance line claimed the image was kept (it now isn't). Both corrected.
+- New suite `tests/test_uninstall_completeness.py`: static-source assertions
+  that these uninstallers keep their rm/rmi/volume-rm/rmtree steps, and that
+  repo deletion stays guarded on the directory actually being a Paiton
+  checkout.
+
+### Added — LiteLLM gateway: one OpenAI URL for the whole stack
+- New **LiteLLM Gateway** media backend (Backend Installers → Install, proxy
+  on `:4000`). The Manager **generates its routing table from its own state**
+  right before every start: each *running* service card becomes a model
+  `svc-<key>` (the exact served id probed live at `/v1/models`) and every
+  saved **Cloud endpoint** becomes `cloud-<id>` wired as its **fallback
+  chain** — chat keeps working on the GPU and only pays cloud APIs when the
+  local model actually fails. `POST /api/litellm/router` regenerates (and by
+  default bounces) the proxy after you change the cast.
+- The generated `~/litellm/config.yaml` embeds cloud keys, so it is written
+  `0600`, gets a generated **master key** (`~/litellm/manager.key`), and the
+  proxy is pinned to `127.0.0.1` — without those it would be an open relay
+  for every API key it fronts.
+- **LiteLLM Gateway as a chat harness**: picking it in a card's Chat-with
+  dropdown chats *through* the gateway — a dedicated `gw_<service>` Hermes
+  profile points at `:4000/v1` with model `svc-<key>`, so that chat gets
+  local-first + cloud-fallback routing for free (the card's engine is
+  pre-flight checked first, since the gateway route only exists while the
+  service runs).
+- The gateway also speaks **`/v1/messages` (Anthropic) and `/v1/responses`**
+  in front of any local card — verified live, including thinking blocks —
+  so Claude-Code-style clients can be aimed at a local model by changing
+  nothing but the base URL and key.
+
+### Fixed — Backend Installers picker hijacked the LiteLLM search
+Typing "LiteLLM" in the Backend Installers picker opened the **llamafile**
+card instead: `litellm` was missing from the frontend's installer-group and
+media-slug lists, so the entry never appeared and the fuzzy matcher picked the
+closest real thing. Now `LiteLLM Gateway (llm)` is its own entry and its card
+opens (verified in-browser).
+
+### Added — OpenViking memory inside LocalAI chats
+- The Manager now registers the **OpenViking MCP connector** with the LocalAI
+  chat app (`/api/chats/mcp-connectors`, endpoint + API key resolved from
+  `~/.openviking/ovcli.conf`) and attaches it to each manager-linked proxy
+  model, so chats in LocalAI's UI can search/read the same viking memory
+  Hermes uses. Verified live: a proxy-model chat called
+  `openviking__grep`/`search` nine times and pulled real matches out of
+  `viking://user/j/...`. The connector is created once and reused; if
+  OpenViking isn't installed the step is skipped silently.
+- Proxy model configs now declare `known_usecases: [chat, llm]` and
+  `features.functions` — without them the 5.x chat app keeps remote proxy
+  models out of its model picker ("No chat model"), since its capabilities
+  endpoint only lists backend-inferred flags and cloud-proxy infers none.
+
+### Added — LocalAI as a chat frontend for any service card
+- Picking **LocalAI** in a service or cloud card's Chat-with dropdown makes
+  LocalAI's own web UI (and its `/v1` API) a frontend for that endpoint: the
+  Manager writes a per-card `cloud-proxy` passthrough model config into the
+  LocalAI install (upstream key delivered via a `0600` `api_key_file` — older
+  LocalAI builds silently ignore the inline `api_key` field), starts the
+  engine if it's down, installs the `cloud-proxy` backend from LocalAI's
+  gallery when missing, and opens its UI. Switching away removes the proxy
+  model and its key file; the LocalAI engine itself is left alone. Verified
+  live: chat through LocalAI's `/v1/chat/completions` round-trips to the
+  service with real tokens and LocalAI's own timings.
+
+### Fixed — Uninstall works for the five newest media engines
+- **Llamafile, KoboldCpp, Basalt, SGLang and TensorRT-LLM** all failed their
+  card's Uninstall with "unknown media backend": the shared
+  `scripts/uninstall_media.sh` kill-and-delete map predated the new-engine
+  wave, so those slugs fell into the error branch. Added each engine's
+  path-anchored process pattern (matching exactly how the Manager launches
+  it, including SGLang/TensorRT's venv python children); verified live —
+  a llamafile uninstall now stops the running process and removes the
+  managed dir end-to-end.
+
+## [2026-12-08]
+
+### Added — Manager Update needs two deliberate clicks
+- The updater dialog's 'Install updates' no longer applies on the spot: the
+  first click **arms** the dialog (an amber row spells out what happens —
+  the current version becomes the rollback point, then pull + rebuild +
+  restart) and swaps the buttons to **Back / Yes, update**. Only the second
+  click POSTs `/api/updater/apply`, so one stray click can never replace
+  the last-known-good restore point's slot. Arming resets on Back, dialog
+  close and a fresh check; labels added in all 9 locales. Verified live
+  against a stubbed backend: zero apply calls after the first click,
+  exactly one after 'Yes, update'.
+
+### Fixed — paiton detection can't crash on warning lines
+- `detect_paiton_docker` parsed every non-empty line of `docker ps` as a
+  tab-separated container row; a warning line **without** tabs (observed on
+  the Windows CI runners) crashed the unpack and 500'd `/api/media/status`,
+  failing the Windows smoke test. Only tab-separated rows are parsed now,
+  and the unpack is padded so short rows can't throw.
+
+### Changed — GitHub page caught up with the app
+- README: new **Chat with cloud providers** section (10 provider presets +
+  custom URL, live per-provider model curation with free/paid tier chips,
+  server-side keys, Open-in-Hermes); a **media and extra engines** table
+  now lists every installable engine beyond the service backends —
+  InvokeAI, WanGP, Fugue, LocalAI, ACE-Step, DiffRhythm, MusicGPT, SGLang,
+  TensorRT-LLM, KoboldCpp, Llamafile, Basalt; installer entries added for
+  Strata, Brains & Tools benchmarks and the chat harnesses (OpenCode,
+  OpenClaw, OpenHands); LM Studio documented with the OpenViking MCP
+  bridge — the retired Beledarian Suite plugin is gone from the docs. The inline changelog list at
+  the bottom of the README was backfilled from 0.5.378 through 0.5.391 (security hardening, the
+  supervisor, native Windows support via PR #3, and the whole cloud-card arc).
+
+### Added — Cloud card: provider presets (paste a key and go)
+- The add-endpoint form now starts with a **provider picker**: Google
+  Gemini, OpenAI, Anthropic (Claude), DeepSeek, xAI, Mistral, Groq,
+  Cerebras, OpenRouter, Together — each brings its own base URL (editable,
+  so proxies work), its display name, and a **"Get a key ↗"** link to the
+  right console page. Only the API key is required; "Custom (paste URL)"
+  keeps the raw fields for any other OpenAI-compatible endpoint.
+- Every endpoint now carries a `provider` id (stored, or auto-detected from
+  the host for entries added before). The model dropdown always comes from
+  the **live `GET base/v1/models` probe** — presets never bake in a model
+  table that could go stale — but the probe now curates per provider:
+  non-chat families (whisper/tts/embeddings/image/moderation/…) are
+  stripped, and free/paid labels appear where the provider has a stated
+  convention (Google quotas as before; OpenRouter's `:free` suffix).
+- Backend: `CLOUD_PROVIDERS` table + `_cloud_provider_for()` host
+  detection; `POST /api/cloud/add` accepts `{provider, api_key}` alone;
+  `GET /api/cloud` echoes `providers` and per-endpoint `provider`.
+
+### Changed — Cloud card: pickers instead of an inline chat box
+- The Cloud card no longer embeds a mini chat. It is now
+  **[endpoint ▼] + [frontend ▼] + Launch chat**, with a **model-version
+  selector under the endpoint picker** (choices from the live probe, so the
+  exact served version — `gemini-3.5-flash` vs a dated snapshot — is an
+  explicit pick, not a default you never see). Your pick is persisted to the
+  endpoint (`POST /api/cloud/set`) and Launch always binds that exact model.
+- **Frontend selector matches the service cards**: Hermes first; installed
+  experimental frontends (OpenCode/OpenClaw/OpenHands) follow. Non-Hermes
+  launches go through the same harness layer as service cards — OpenCode gets
+  a private serve pointed at the provider, OpenClaw gets the gateway provider
+  entry, OpenHands gets the runtime env — all fed the card's base_url + key +
+  chosen model. Switching frontend stops the old harness; removing the card
+  stops its harness.
+- Live-verified end to end on the Gemini free-tier card: OpenCode serve came
+  up on :4761 with the provider URL, key and model pinned in its config, and
+  was torn down when the card went back to Hermes. The inline-chat endpoints
+  (`/api/cloud/chat`) stay for scripts; the UI just doesn't use them.
+
+### Added — Cloud endpoints open a full Hermes chat (Open in Hermes)
+- The Cloud card's endpoints row gained an **Open in Hermes** button: it
+  launches a dedicated Hermes profile (`cloud-<name>`) bound to the saved
+  endpoint, so the chat opens a real Hermes tab — tools, memory, sessions —
+  against a provider that has no local process at all.
+- model / base_url / API key re-sync into that profile on every click (the
+  key rides in the profile `.env` and still never reaches the browser), and
+  the tab signs in with the same one-use webapp launch ticket the service
+  cards use.
+- Same pre-flight discipline as local cards: a failed endpoint probe returns
+  503 with the reason instead of opening a tab that could never answer;
+  `?force=1` opens anyway (e.g. auth-only providers). The profile name is
+  pinned in `config/cloud.json`, so renaming an endpoint can't orphan it.
+- Backend: `GET /api/hermes/webapp-link?cloud=<id>[&model=][&force=1]`.
+
+### Fixed — llama.cpp Windows installer dead-ended on half-published releases
+- upstream creates the bNNNN release object minutes before its assets finish
+  uploading; the script pinned to the newest release, so during that window a
+  non-NVIDIA machine found "no Windows x64 build" (CI caught it live: vulkan
+  zip uploaded 14s after the test ran). It now walks candidates newest-first,
+  takes the first release that carries the needed build, and plain CPU is an
+  extra fallback tier after Vulkan.
+
+### Changed — Cloud card moved to the left column
+- Sits at the top of the installer sequence (right under the service card),
+  same width/alignment as the service cards — it reads as a service, so it
+  belongs with them. Existing saved card orders get it inserted at the top
+  once; after that the ↑ handles decide where it lives.
+
+### Added — Cloud card (chat with remote models)
+- New right-column **Cloud** card: register any OpenAI-compatible provider
+  (base URL + API key + optional default model), each with a live `/v1/models`
+  health dot and latency. Chat happens right in the card — pick provider,
+  pick model, talk. Not a service card: remote endpoints have no local
+  process, so no scripts/watchdog/GPU budget.
+- Keys are stored in `config/cloud.json` (gitignored) on the backend and
+  **never sent to the browser**; chat is proxied by `POST /api/cloud/chat`,
+  which also sidesteps provider CORS. Probe results cached 10 s/endpoint so
+  opening the card can't storm providers. History trimmed (32 msgs / 16k
+  chars), provider errors surface verbatim (502 + provider code).
+- Routes: `GET /api/cloud`, `POST /api/cloud/add|remove`,
+  `GET /api/cloud/probe/<id>`, `POST /api/cloud/chat` (docs/API.md).
+  Cap: 12 endpoints. `tests/test_cloud.py` covers add/validation/persist/
+  probe/chat/remove/cap (26 checks); live-verified end-to-end against a
+  stub provider (add → probe → chat → 401 passthrough → remove).
+
+### Merged — native Windows support (PR #3, by @anddom03)
+- `windows/` service layer (setup.ps1, uninstall.ps1, manager/launcher/ports),
+  `scripts/windows/` installers, and `platform_compat.py` — one platform
+  boundary for the whole backend. Per-platform ports via
+  `config/windows-ports.json`.
+- `.github/workflows/tests.yml`: CI now runs on pushes and PRs (Linux jobs
+  are the hard gate). The bootstrap problem — the gate shipped inside the PR
+  it gates — was solved by merging; first post-merge run on main is green.
+- Merge notes: boot conflict resolved per platform (Windows keeps the LAN
+  bind + windows_manager_ports default; Linux stays 127.0.0.1 by default);
+  the duplicate no-rocm-smi VRAM fallback in `_get_gpu_vram_gb` collapsed
+  (review ask #1); README quickstart clones upstream (ask #4).
+
+### Added — Supervisor: watchdog, alerts, log caps
+- Per-card watchdog thread: a crash restarts through the normal start path
+  (max 5 restarts per 30 min, then it gives up and says so); manual stops are
+  never fought. Restart cause classified (OOM vs exit), last log line quoted
+  in the alert.
+- Bell button (top-right, next to Backup): alert history (last 30), webhook
+  settings (ntfy/Slack/Discord) with a send-test, low-disk threshold, and a
+  per-card auto-restart toggle persisted to services.json.
+- Log janitor: copytruncate caps oversized service logs (12 MB → keep newest
+  6 MB) without restarting anything.
+- New endpoints GET/POST /api/alerts, GET /api/watchdog,
+  POST /api/service/<key>/settings; full docs/API.md; scripts/llmctl.py
+  (stdlib CLI); TROUBLESHOOTING.md.
+- Fixed — process-branch status: the 0.5.378 status refactor dropped the
+  gpu_memory assignment in the process branch, so every running
+  process-based card (llama.cpp family) polled as status:'error'. Caught by
+  an end-to-end fake-service test (crash → auto-restart verified with new
+  pid + counters; 20 MB log rotated to 6 MB; low-disk alert fired).
+
+### Fixed — security re-audit pass (bypasses found in my own gate, closed)
+A second adversarial pass on the just-shipped gate found three real holes
+and one latent XSS sink, all confirmed by live probes before fixing:
+- **Cross-origin GETs sailed through** — the Origin wall only covered
+  mutating methods, so a rebinding-style or blind cross-site GET (even an
+  <img> tag) could trigger side-effect GETs like /api/backup (a probe
+  physically created a snapshot). Origin is now checked on EVERY /api call,
+  and any browser request carrying Sec-Fetch-Site: cross-site is refused
+  outright — curl/urllib send neither header, so CLI and scripts are
+  untouched.
+- **DNS rebinding was unguarded** — a local-looking request addressed to
+  evil.example:9000 (rebound to 127.0.0.1) got the localhost exemption.
+  Local callers must now address the Manager by a loopback name, an RFC1918
+  literal, or the :3000 dashboard port; a domain Host is refused.
+- **Token guessing had no cost** — per-address counter: >8 failed token
+  attempts in 60s returns 429; a correct token resets the counter and works
+  immediately, so no legitimate user can be locked out.
+- **Latent XSS in two popup handlers** (chat/Web-UI failure paths built
+  failure popups with innerHTML + server-provided strings; an XSS there
+  could read the localStorage token). Replaced with textContent DOM
+  construction.
+- Re-verified the whole battery on the hardened build: 403 for evil-Origin
+  GET, blind cross-site GET (no snapshot created), domain Host, LAN
+  no-token direct AND proxied, wrong token; 200 for CLI direct, CLI POST,
+  same-origin browser GET/POST through the proxy, token via header;
+  throttle proven (403×8 then 429, correct token unaffected); fresh local
+  dashboard + Update dialog + Roll back point intact.
+
+### Added — Security: local-first bind + LAN token
+- **Both services now bind to 127.0.0.1 by default** (`:9000` API, `:3000`
+  dashboard) — the code default AND the systemd unit templates. Nothing on
+  the network can reach a stock Manager at all.
+- **`MANAGER_TOKEN`** (via `config/security.env`, auto-loaded by both units;
+  `.example` in repo, real file gitignored): when set, every request that
+  comes through the dashboard proxy must carry the token — the Next.js
+  middleware stamps all proxied `/api` calls with `X-Manager-Proxy: 1`, so
+  LAN visitors can no longer ride the proxy in without it. One browser visit
+  to `http://<host>:3000/?token=<token>` seeds it into localStorage and it is
+  sent on every request from then on. Loopback CLI/scripts/self-calls need no
+  token. Token comparison is constant-time.
+- **Drive-by request protection**: mutating `/api` calls from a browser must
+  carry an Origin matching the dashboard (same host, port 3000). CORS is no
+  longer `*` — restricted to the dashboard origins. A malicious web page can
+  no longer POST start/stop/restore at a localhost Manager.
+- **32 MB request body cap** (`MAX_CONTENT_LENGTH`) with a clean 413 —
+  restores and any other upload can't be used to exhaust memory/disk.
+- Removed the dead `/api/[...path]` route handler: the `next.config` rewrite
+  shadows it, and its JSON-only proxy would silently corrupt binary downloads
+  (backup tar.gz) and multipart uploads if it ever became live.
+- README gains a Security section (LAN enable steps + honest note that model
+  servers still listen openly on their own ports by design).
+- Verified by attack battery: LAN without token 403 (direct AND via proxy),
+  wrong token 403, header/query token 200, evil-Origin POST 403 (direct and
+  proxied), 33 MB upload 413, CORS absent for foreign origins; browser E2E:
+  token seeded + stripped + survives reload; fresh local user unaffected.
+
+### Added — Whole-stack backup / restore
+- The Manager now snapshots its own settings (every `config/*.json` state file,
+  the loader-generated service scripts, and the pinned VERSION) into
+  `config/backups/stack-<ts>-<tag>.tar.gz` — a manifest records version, host and
+  file list. A fresh snapshot is taken automatically once per day on boot
+  (newest 14 auto snapshots kept on rotation; manual ones never pruned).
+- Header button (next to **Update All**): a single **Backup** button opens one
+  dialog that does both jobs — **Create backup** downloads a fresh snapshot;
+  **Saved snapshots** lists the on-disk archives (auto + manual + guards), each
+  with its own **Restore**; a "Restore from a file…" link takes a `stack-*.tar.gz`
+  from another machine. The button tooltip explains what it covers and points at
+  the updater's Roll back for bad updates. Restore is guarded three ways: the current
+  state is snapshotted as a `pre-restore` guard first, the archive's `manifest.json`
+  is metadata and never re-extracted, and the archive's
+  `services.json` must parse before anything is touched, and only whitelisted
+  relative paths are extracted (`filter='data'` blocks traversal/absolute paths).
+  The backend restarts itself after a restore so the restored services.json takes
+  effect. Endpoints: `GET /api/backup`, `GET /api/backups`,
+  `POST /api/backup/restore` ({name} or multipart file upload).
+- This is the safety net for the security hardening round: config-level accidents
+  are now one Restore click from being undone (models/backends stay out — the
+  installer cards own those).
+- The pre-existing totals/power ledger prune (20-file budget in the same
+  `config/backups/` dir, run every 30 min) now skips `stack-*` archives —
+  without the skip it silently deleted fresh stack snapshots within minutes.
+
+### Added — Update rollback (one click back to the previous version)
+- Before an update is applied, the updater records the running commit and
+  version in `config/update_history.json` (a settings file — it rides in every
+  stack backup) and takes a paired `stack-*-pre-update` settings snapshot
+  (newest 5 kept).
+- The updater dialog grows a **Roll back** row: the code resets to the
+  pre-update commit, the frontend rebuilds, and the backend restarts — while
+  **current settings are deliberately kept** (`git reset --hard`'s collateral
+  reverts under `config/` are undone from a fresh `pre-rollback` snapshot;
+  VERSION follows the code). Repeated rollbacks step back update by update,
+  and a later update fast-forwards forward again — safe because the updater is
+  the only thing that ever moves this checkout. If an update's config
+  migrations break the older code, the paired pre-update snapshot undoes those
+  too via Restore.
+- Endpoints: `GET /api/updater/rollback-info`, `POST /api/updater/rollback`.
+- After an update installs, the next page load shows a one-time toast pointing
+  at the Roll back button (parked in localStorage across the update's reload),
+  so the escape hatch is discoverable exactly when it matters.
+
+### Fixed — post-feature audit pass (backup/restore + rollback)
+- Restore validation now REJECTS symlink/hardlink archive members up front.
+  Previously they sailed past the path allowlist and `filter='data'` aborted
+  mid-extraction — leaving a half-applied restore. Now nothing is touched
+  unless the whole archive passes.
+- Restore/rollback wait loops handshake on a new `boot_time` field in
+  `/api/system`: the UI reloads only when a process with a NEW start stamp
+  answers, never the old backend that keeps replying for a second after
+  scheduling its own restart.
+- The rollback wait loop polled `/api/updater/rollback-info`, which does not
+  exist in the older code a rollback lands on — a 404 loop burning the full
+  60 s timeout. It polls `/api/system` (present in every version) now.
+- `make_stack_backup` gives same-second snapshots distinct names
+  (`...-manual-2.tar.gz`) instead of clobbering an archive being served.
+- Proven under attack: traversal members, bogus/traversal names, garbage
+  uploads, symlink members (including at allow-listed paths) all rejected
+  before any write; a poisoned `services.json` restore was undone byte-exact
+  by the automatic `pre-restore` guard.
+
+### Added — Inkling 2 Small (594B MoE) in the model catalog
+- **Inkling 2 Small** (Thinking Machines Lab, 594B-param MoE) added to the installer
+  model picker:
+  - vLLM card: `thinkingmachines/Inkling-2-Small` (NVFP4, ~305 GB) and
+    `Inkling-2-Small-MXFP8` (~611 GB), full-repo snapshot downloads.
+  - llama.cpp / LM Studio cards: `inkling2-small-q4kxl` (`*UD-Q4_K_XL-*.gguf`,
+    9 shards, 354 GB), `inkling2-small-iq3xxs` (`*UD-IQ3_XXS-*.gguf`, 6 shards,
+    226 GB) from unsloth, and `inkling2-small-iq2xxs` (bartowski, 5 shards,
+    166 GB). Sharded quants live in per-quant subdirs; the hf CLI's `--include`
+    matches full repo paths, so these globs carry a leading `*` (verified against
+    the live HF trees: flat prefix globs match zero files). Vision needs the
+    `mmproj-*.gguf` sidecar manually.
+  - Fixed `inkling2-mini` size label (~13 GB → ~17 GB; actual file is 16.6 GB).
+
+### Added — Amazon Ergo (1.1T MoE) in the model catalog
+- **Amazon Ergo** (Amazon's first open-weights model since Nova, released at re:Invent
+  Dec 2026; 1.1T-parameter MoE, 55B active, 1M context) is now downloadable from the
+  installer's model picker:
+  - vLLM card: `Amazon-FMR/Ergo` (MXFP4, ~626 GB), `-mxfp8` (~1.17 TB), `-bf16` (~2.22 TB).
+    Needs vLLM nightly / the `vllm/vllm-openai:amazon-fmr-ergo` image.
+  - LM Studio / llama.cpp / Ollama GGUF card: `ggml-org/Ergo-GGUF` (MXFP4, ~622 GB),
+    `Firworks/Ergo-IQ2_S-GGUF` (~361 GB), and `HumanjavaEnterprises/Ergo-upstream-GGUF`
+    (IQ2_XXS one-card build, ~285 GB — sized for one 96 GB GPU + 256 GB system RAM).
+    llama.cpp needs a build with PR #33485 (merged to master).
+- It is the first catalog model that is deliberately NOT 4-bit-friendly: even 4-bit
+  Ergo is 626 GB. The GGUF quants bottom out at ~2-bit for large-workstation rigs.
+  All repos and split-shard file names verified live on Hugging Face.
+
 ## [2026-12-07]
 
 ### Fixed — three media backends that never started, and Open UI's wrong target

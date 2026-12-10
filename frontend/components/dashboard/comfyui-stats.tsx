@@ -10,7 +10,9 @@ import { getApiUrl } from '@/lib/api-config';
 import { useLang } from '@/lib/i18n';
 import { toast } from 'sonner';
 import type { GPUInfo } from '@/lib/types';
+import { openWebUI } from '@/lib/open-webui';
 import { VendorChips, type VendorState } from '@/components/dashboard/installer-section';
+import { CustomSelect } from '@/components/ui/custom-select';
 import { pollMs } from '@/hooks/use-dashboard-data';
 
 interface ComfyUIDevice {
@@ -75,8 +77,9 @@ interface MediaBackendRow {
   outputs?: { images: number; videos: number; audio: number };
 }
 interface MediaStatus {
-  radiance: { running: boolean; model: string | null; port: number; url: string; models: RadianceModel[]; gpu?: VendorState | null; experimental?: boolean };
+  radiance: { running: boolean; model: string | null; port: number; url: string; models: RadianceModel[]; gpu?: VendorState | null; experimental?: boolean; installed?: boolean };
   paiton: PaitonModel[];
+  paiton_installed?: boolean;
   paiton_gpu?: VendorState | null;
   comfyui?: { running: boolean; port: number | null; url: string; gpu?: VendorState | null };
   backends?: MediaBackendRow[];
@@ -347,6 +350,16 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
     try { localStorage.setItem('lm_media_engine', e); } catch {}
   };
 
+  // A persisted engine choice can outlive the engine: Radiance/Paiton
+  // uninstalls must drop the card back to ComfyUI instead of showing an
+  // option-less dropdown / phantom start buttons.
+  useEffect(() => {
+    if (!media) return;
+    const radUp = !!media.radiance && (media.radiance.installed || media.radiance.running);
+    if (engine === 'radiance' && !radUp) pickEngine('comfyui');
+    if (engine === 'paiton' && !media.paiton_installed) pickEngine('comfyui');
+  }, [media, engine]);
+
   // Media backend row for the current engine id (undefined for the three
   // classic engines) — drives body, Start/Stop, Open UI and labels.
   const backendFor = (e: string) => media?.backends?.find((b) => b.slug === e);
@@ -468,10 +481,12 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
     return best ? best.index : 0;
   };
 
-  // Engines that accept more than one card today (radiance tensor
-  // parallel). Everything else starts single-GPU by pinning
-  // HIP/CUDA_VISIBLE_DEVICES to the picked card.
-  const multiCapable = engine === 'radiance';
+  // Engines that accept more than one card today: radiance (tensor
+  // parallel) and ComfyUI (both cards visible; GGUF/MultiGPU-style nodes
+  // pin their model section to a card via their device input). Everything
+  // else starts single-GPU by pinning HIP/CUDA_VISIBLE_DEVICES to the
+  // picked card.
+  const multiCapable = engine === 'radiance' || engine === 'comfyui';
   const multiOn = multiCapable && selectedGpus.length > 1;
   const pickHw = (v: string) => {
     if (v === 'multi') {
@@ -489,11 +504,11 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
     try {
       let res: Response;
       if (engine === 'comfyui') {
-        if (selectedGpu === null) { setStarting(false); return; }
+        if (!multiOn && selectedGpu === null) { setStarting(false); return; }
         res = await fetch(getApiUrl('/api/comfyui/start'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ gpu: selectedGpu }),
+          body: JSON.stringify({ gpu: multiOn ? [...selectedGpus].sort((a, b) => a - b) : selectedGpu }),
         });
       } else if (engine === 'radiance') {
         if (!radModel || selectedGpus.length === 0) { setStarting(false); return; }
@@ -545,19 +560,19 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
       // github.com (burned: KoboldCpp opened the repo, LocalAI localai.io).
       // Keep the homepage only for backends that cannot serve a UI.
       if (b.ui && b.port && b.installed) {
-        window.open(`http://127.0.0.1:${b.port}/`, '_blank', 'noopener');
+        openWebUI(`http://127.0.0.1:${b.port}/`, b.name || 'UI');
       } else if (b.url) {
         window.open(b.url, '_blank', 'noopener');
       }
       return;
     }
     if (engine === 'comfyui') {
-      window.open(`http://127.0.0.1:${status?.port || 8188}`, '_blank', 'noopener');
+      openWebUI(`http://127.0.0.1:${status?.port || 8188}`, 'ComfyUI');
     } else if (engine === 'radiance') {
-      window.open(media?.radiance.url || 'http://127.0.0.1:8004/', '_blank', 'noopener');
+      openWebUI(media?.radiance.url || 'http://127.0.0.1:8004/', 'Radiance');
     } else {
       const m = media?.paiton.find((p) => p.slug === paitonSlug);
-      if (m) window.open(`http://127.0.0.1:${m.port}/`, '_blank', 'noopener');
+      if (m) openWebUI(`http://127.0.0.1:${m.port}/`, m.name || 'UI');
     }
   };
 
@@ -640,21 +655,28 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
             )}
             {/* Engine switch: ComfyUI node graphs, Radiance media engines,
                 Paiton single-model media launchers — one card, one Start. */}
-            <select
+            <CustomSelect
               value={engine}
-              onChange={(e) => pickEngine(e.target.value as Engine)}
-              className="h-6 w-[94px] rounded-md border border-border bg-background px-2 text-[11px] font-medium focus:outline-none focus:ring-1 focus:ring-ring"
-            >
-              <option value="comfyui">{t('cu.engine_comfyui')}</option>
-              <option value="radiance" title={t('cu.experimentalNote')}>{t('cu.engine_radiance')}</option>
-              <option value="paiton" title={t('cu.experimentalNote')}>{t('cu.engine_paiton')}</option>
-              {/* Only installed backends appear here — start them from the
-                  Backend Installers cards first. */}
-              {media?.backends?.filter((b) => b.installed).map((b) => (
-                <option key={b.slug} value={b.slug}
-                        title={b.experimental ? t('cu.experimentalNoteBackend') : undefined}>{b.name}</option>
-              ))}
-            </select>
+              onChange={(v) => pickEngine(v as Engine)}
+              className="w-[94px]"
+              triggerClassName="h-6 w-full border border-border bg-background px-2 text-[11px] font-medium"
+              items={[
+                { value: 'comfyui', label: t('cu.engine_comfyui') },
+                ...(media?.radiance?.installed || media?.radiance?.running
+                  ? [{ value: 'radiance', title: t('cu.experimentalNote'), label: t('cu.engine_radiance') }]
+                  : []),
+                ...(!!media?.paiton_installed
+                  ? [{ value: 'paiton', title: t('cu.experimentalNote'), label: t('cu.engine_paiton') }]
+                  : []),
+                // Only installed backends appear here — start them from the
+                // Backend Installers cards first.
+                ...(media?.backends?.filter((b) => b.installed).map((b) => ({
+                  value: b.slug,
+                  title: b.experimental ? t('cu.experimentalNoteBackend') : undefined,
+                  label: b.name,
+                })) ?? []),
+              ]}
+            />
             <Button variant="outline" size="sm" className="h-6 gap-1 px-2 text-[11px]"
               onClick={() => onViewLogs(engine === 'comfyui' ? 'comfyui' : engine,
                                         engine === 'paiton' ? paitonSlug : undefined)}>
@@ -717,21 +739,22 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
         </div>
         {!running && backendFor(engine)?.startable !== false && backendFor(engine)?.installed !== false && gpus.length > 0 && (
           <div className="pt-2">
-            <select
+            <CustomSelect
               value={hwValue}
-              onChange={(e) => pickHw(e.target.value)}
+              onChange={(v) => pickHw(v)}
               title={t('cu.hwSelectTitle')}
-              className="w-full h-8 max-w-xs rounded-md border border-border bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
-            >
-              {gpus.map((g) => (
-                <option key={g.index} value={String(g.index)}>
-                  GPU {g.index} — {shortHwName(g.name)} · {t('cu.hwFree', { n: ((g.memory_total - g.memory_used) / 1024).toFixed(0) })}
-                </option>
-              ))}
-              {multiCapable && gpus.length > 1 && (
-                <option value="multi">{t('cu.hwMulti', { n: gpus.length })}</option>
-              )}
-            </select>
+              className="w-full max-w-xs"
+              triggerClassName="h-8 w-full border border-border bg-background px-2 text-xs"
+              items={[
+                ...gpus.map((g) => ({
+                  value: String(g.index),
+                  label: <>GPU {g.index} — {shortHwName(g.name)} · {t('cu.hwFree', { n: ((g.memory_total - g.memory_used) / 1024).toFixed(0) })}</>,
+                })),
+                ...(multiCapable && gpus.length > 1
+                  ? [{ value: 'multi', label: <>{engine === 'comfyui' ? t('cu.hwMultiSplit', { n: gpus.length }) : t('cu.hwMulti', { n: gpus.length })}</> }]
+                  : []),
+              ]}
+            />
           </div>
         )}
         {/* These engines are all driveable over the manager's API — an LLM
@@ -784,17 +807,18 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
             {/* Pick which .rad generator the engine serves — say why the
                 picker is there: one model per server instance. */}
             <p className="text-muted-foreground">{t('cu.modelPickerRadiance')}</p>
-            <select
+            <CustomSelect
               value={radModel}
-              onChange={(e) => setRadModel(e.target.value)}
-              className="w-full h-8 rounded-md border border-border bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
-            >
-              {media?.radiance.models.map((m) => (
-                <option key={m.name} value={m.name} style={m.downloaded ? { color: '#10b981' } : undefined}>
-                  {m.downloaded ? '✓ ' : ''}{m.name} · {m.size} · {m.kind}
-                </option>
-              ))}
-            </select>
+              onChange={(v) => setRadModel(v)}
+              className="w-full"
+              triggerClassName="h-8 w-full border border-border bg-background px-2 text-xs"
+              // The ✓ mark carries what the green option color used to say —
+              // listbox items have no per-option color.
+              items={media?.radiance.models.map((m) => ({
+                value: m.name,
+                label: <>{m.downloaded ? '✓ ' : ''}{m.name} · {m.size} · {m.kind}</>,
+              })) ?? []}
+            />
             {media?.radiance.running ? (
               <div className="grid grid-cols-2 gap-x-6 gap-y-1.5">
                 <Metric label={t('cu.model')} value={media.radiance.model || '—'} accent />
@@ -823,15 +847,13 @@ export function ComfyUIStats({ onViewLogs, pollSeconds }: { onViewLogs: (engine:
             {/* One launcher at a time from this picker (several servers can
                 run at once, but the card starts/monitors the selected one). */}
             <p className="text-muted-foreground">{t('cu.modelPickerPaiton')}</p>
-            <select
+            <CustomSelect
               value={paitonSlug}
-              onChange={(e) => setPaitonSlug(e.target.value)}
-              className="w-full h-8 rounded-md border border-border bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
-            >
-              {media?.paiton.map((m) => (
-                <option key={m.slug} value={m.slug}>{m.name} · {m.kind}</option>
-              ))}
-            </select>
+              onChange={(v) => setPaitonSlug(v)}
+              className="w-full"
+              triggerClassName="h-8 w-full border border-border bg-background px-2 text-xs"
+              items={media?.paiton.map((m) => ({ value: m.slug, label: <>{m.name} · {m.kind}</> })) ?? []}
+            />
             {paitonSel && (
               <div className="flex items-center gap-2">
                 <KindTag kind={paitonSel.kind} />

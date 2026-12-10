@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import type { SystemInfo, GPUInfo } from '@/lib/types';
 import { getApiUrl } from '@/lib/api-config';
+import { openWebUI, isInApp } from '@/lib/open-webui';
 import { SystemStats } from './system-stats';
 import { GPUSidebar } from './gpu-sidebar';
 import { Separator } from '@/components/ui/separator';
@@ -91,12 +92,17 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
     const c = mediaStatus.comfyui;
     if (c) rows.push({ key: 'comfyui', label: 'ComfyUI', url: c.url, port: c.port, running: !!c.running, ui: true });
     const r = mediaStatus.radiance;
-    if (r) rows.push({ key: 'radiance', label: r.model ? `Radiance · ${r.model}` : 'Radiance', url: r.url, port: r.port, running: !!r.running, ui: true, experimental: r.experimental !== false });
-    const prun: any[] = (mediaStatus.paiton || []).filter((p: any) => p.running);
-    for (const p of prun) rows.push({ key: `paiton-${p.slug}`, label: 'Paiton', url: `http://127.0.0.1:${p.port}/`, port: p.port, running: true, ui: true, experimental: p.experimental !== false });
-    if (!prun.length && mediaStatus.paiton?.[0]) {
-      const p = mediaStatus.paiton[0];
-      rows.push({ key: `paiton-${p.slug}`, label: 'Paiton', url: '', port: p.port, running: false, ui: true, experimental: p.experimental !== false });
+    // Gate on installed: the container-based uninstall removes the image, and
+    // a lingering sidebar row for an uninstalled engine is what the user sees
+    // as "still there". Running counts (a stale container still needs a Stop).
+    if (r && (r.installed || r.running)) rows.push({ key: 'radiance', label: r.model ? `Radiance · ${r.model}` : 'Radiance', url: r.url, port: r.port, running: !!r.running, ui: true, experimental: r.experimental !== false });
+    if (mediaStatus.paiton_installed) {
+      const prun: any[] = (mediaStatus.paiton || []).filter((p: any) => p.running);
+      for (const p of prun) rows.push({ key: `paiton-${p.slug}`, label: 'Paiton', url: `http://127.0.0.1:${p.port}/`, port: p.port, running: true, ui: true, experimental: p.experimental !== false });
+      if (!prun.length && mediaStatus.paiton?.[0]) {
+        const p = mediaStatus.paiton[0];
+        rows.push({ key: `paiton-${p.slug}`, label: 'Paiton', url: '', port: p.port, running: false, ui: true, experimental: p.experimental !== false });
+      }
     }
     // Media backends (InvokeAI/WanGP/LocalAI/ACE-Step/MusicGPT/...): one
     // row per INSTALLED backend — the button exists as soon as the
@@ -150,12 +156,27 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
   // (big -> default, lmstudio -> llama.cpp-on-9070, strata_* -> a per-service
   // profile bound to that service's model/port/key — created on first use).
   const openModelChat = async (key: string) => {
-    const win = window.open('about:blank', '_blank');
+    // In the AppImage window there is no popup blocker to outrun: skip the
+    // placeholder tab and let the GUI bridge open an in-app window instead.
+    const inApp = isInApp();
+    const win = inApp ? null : window.open('about:blank', '_blank');
     const fail = (msg: string) => {
+      if (inApp) {
+        toast.error(t('sidebar.chatOpenFailed', { msg }));
+        return;
+      }
       if (win) {
         win.document.title = 'Chat failed';
-        win.document.body.innerHTML =
-          '<div style="font-family:sans-serif;padding:2rem;max-width:40rem"><h2>Could not open chat</h2><p>' + msg + '</p></div>';
+        // Build DOM nodes with textContent — never innerHTML with a
+        // server-provided message (an error string is not HTML-safe).
+        const box = win.document.createElement('div');
+        box.setAttribute('style', 'font-family:sans-serif;padding:2rem;max-width:40rem');
+        const h = win.document.createElement('h2');
+        h.textContent = 'Could not open chat';
+        const p = win.document.createElement('p');
+        p.textContent = msg;
+        box.append(h, p);
+        win.document.body.replaceChildren(box);
         win.focus();
       } else {
         alert('Could not open chat: ' + msg);
@@ -166,7 +187,8 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
       const res = await fetch(getApiUrl(url));
       const data = await res.json();
       if (data.success && data.url) {
-        if (win) win.location.href = data.url;
+        if (inApp) openWebUI(data.url, 'Chat');
+        else if (win) win.location.href = data.url;
         else window.open(data.url, '_blank');
       } else {
         fail(data.message || 'unknown error');
@@ -395,7 +417,7 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
                  row carries a Media tag. Running rows open the UI port. */
               <button
                 key={r.key}
-                onClick={() => { if (r.running && r.url) window.open(r.url, '_blank', 'noopener'); }}
+                onClick={() => { if (r.running && r.url) openWebUI(r.url, r.label || 'UI'); }}
                 className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors ${
                   r.running
                     ? (r.llm

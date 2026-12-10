@@ -1,0 +1,124 @@
+"""Chat-harness unit tests: the LocalAI x OpenViking wiring.
+
+These cover the pure config builders only — the live connector handshake
+(connector test lists the OV tools) is verified by the smoke run on boot.
+"""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import app
+
+
+def _fake_home(tmp_path, monkeypatch, conf):
+    d = tmp_path / '.openviking'
+    d.mkdir()
+    (d / 'ovcli.conf').write_text(json.dumps(conf))
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path))
+
+
+def test_ov_mcp_conf_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path))
+    assert app._ov_mcp_conf() is None
+    assert app._ov_mcp_for_localai() is None
+    assert app._ov_mcp_connector_payload() is None
+
+
+def test_ov_mcp_conf_keyless(tmp_path, monkeypatch):
+    _fake_home(tmp_path, monkeypatch, {'url': 'http://127.0.0.1:1934'})
+    assert app._ov_mcp_conf() is None
+
+
+def test_ov_mcp_model_block_uses_query_auth(tmp_path, monkeypatch):
+    _fake_home(tmp_path, monkeypatch, {
+        'api_key': 'k1', 'url': 'http://127.0.0.1:1934/',
+        'account': 'j', 'user': 'j'})
+    block = app._ov_mcp_for_localai()
+    assert block['auto'] is True
+    servers = json.loads(block['remote'])['mcpServers']['openviking']
+    assert servers['url'] == 'http://127.0.0.1:1934/mcp?account_id=j&user_id=j'
+    assert servers['token'] == 'k1'
+
+
+def test_ov_mcp_connector_payload_uses_headers(tmp_path, monkeypatch):
+    # The 5.x chat app only takes MCP from this registry, and the bridge
+    # only answers trusted mode with the account/user HEADERS.
+    _fake_home(tmp_path, monkeypatch, {
+        'root_api_key': 'k2', 'url': 'http://box:1934',
+        'account': 'a1', 'user': 'u1'})
+    p = app._ov_mcp_connector_payload()
+    assert p['name'] == 'openviking'
+    assert p['transport'] == 'http'
+    assert p['url'] == 'http://box:1934/mcp'
+    assert p['token'] == 'k2'
+    assert p['headers'] == {'X-OpenViking-Account': 'a1', 'X-OpenViking-User': 'u1'}
+    assert p['enabled'] is True
+
+
+# --- LiteLLM gateway (media backend 'litellm', :4000) -----------------------
+
+def _fake_router_state(monkeypatch, services=None, ports_up=(), cloud=None, models=None):
+    monkeypatch.setattr(app, 'SERVICES', services if services is not None else {
+        'k1': {'port': 8000, 'default_params': {'port': 8000}, 'model': 'm-A', 'api_key': ''},
+    })
+    monkeypatch.setattr(app.installer, '_port_listening', lambda p, ttl=0: p in ports_up)
+    monkeypatch.setattr(app, '_litellm_served_models',
+                        lambda port, api_key='': list((models or {}).get(port, [])))
+    monkeypatch.setattr(app, '_cloud_load', lambda: cloud or {})
+
+
+def test_litellm_router_local_only_no_fallbacks(tmp_path, monkeypatch):
+    import yaml
+    _fake_router_state(monkeypatch, ports_up={8000}, models={8000: ['model-A']})
+    summary, err = app._litellm_write_router(tmp_path / 'gw')
+    assert err is None
+    cfg = yaml.safe_load((tmp_path / 'gw' / 'config.yaml').read_text())
+    assert [m['model_name'] for m in cfg['model_list']] == ['svc-k1']
+    assert cfg['model_list'][0]['litellm_params']['model'] == 'openai/model-A'
+    assert cfg['model_list'][0]['litellm_params']['api_base'] == 'http://127.0.0.1:8000/v1'
+    assert 'router_settings' not in cfg  # no cloud saved -> no fallback chain
+    assert cfg['general_settings']['master_key'].startswith('sk-mgr-')
+    assert summary['local'] == ['svc-k1'] and not summary['cloud']
+
+
+def test_litellm_router_cloud_fallback_and_anthropic_prefix(tmp_path, monkeypatch):
+    import yaml
+    _fake_router_state(monkeypatch, ports_up={8000}, models={},
+                       cloud={'e1': {'model': 'claude-sonnet-4-5',
+                                     'base_url': 'https://api.anthropic.com/v1',
+                                     'api_key': 'sk-ant-x'}})
+    summary, err = app._litellm_write_router(tmp_path / 'gw')
+    assert err is None
+    cfg = yaml.safe_load((tmp_path / 'gw' / 'config.yaml').read_text())
+    fb = [m for m in cfg['model_list'] if m['model_name'] == 'cloud-e1'][0]['litellm_params']
+    assert fb['model'] == 'anthropic/claude-sonnet-4-5'
+    assert not fb['api_base'].endswith('/v1')  # Anthropic SDK wants the bare host
+    assert cfg['router_settings']['fallbacks'] == [{'svc-k1': ['cloud-e1']}]
+    assert summary['fallbacks'] is True
+
+
+def test_litellm_router_empty_state_refuses(tmp_path, monkeypatch):
+    _fake_router_state(monkeypatch, ports_up=set(), cloud={})
+    summary, err = app._litellm_write_router(tmp_path / 'gw')
+    assert summary is None and 'Nothing to route' in err
+
+
+def test_litellm_router_config_is_0600(tmp_path, monkeypatch):
+    import os
+    import stat
+    if os.name == 'nt':
+        return  # Windows has no POSIX mode bits; 0600 is a POSIX guarantee
+    _fake_router_state(monkeypatch, ports_up={8000})
+    app._litellm_write_router(tmp_path / 'gw')
+    mode = stat.S_IMODE(os.stat(tmp_path / 'gw' / 'config.yaml').st_mode)
+    assert mode == 0o600  # the file embeds every cloud API key
+
+
+def test_litellm_harness_kind_and_loopback_cmd():
+    assert 'litellm' in app.CHAT_HARNESS_KINDS
+    cmd, cwd, env = app._media_backend_cmd('litellm', Path('/x'), 4000)
+    assert cmd[0] == str(Path('/x') / 'venv/bin/litellm')
+    assert '--host' in cmd and '127.0.0.1' in cmd  # never an open relay on the LAN
+    assert env.get('HOST') == '127.0.0.1'

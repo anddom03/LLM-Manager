@@ -62,6 +62,34 @@ cd LLM-Manager
 
 **要求：** 带 systemd 的 Linux 系统、Python 3.8+、Node.js 18+、git，以及一块 GPU —— AMD（ROCm）与 NVIDIA（CUDA）为一线支持，Intel 显卡在部分后端上受支持（有限，见[支持的后端](#支持的后端)下的 Intel 说明）。不需要其他任何东西 —— vLLM、Hermes、ComfyUI 都可以从界面里直接安装（见下文）。
 
+### AppImage（便携版 —— 无需安装 Python 或 Node）
+
+不想安装任何东西？[Releases](https://github.com/SliverFold/LLM-Manager/releases)
+页面有预构建的 `LLM-Manager-x86_64.AppImage`，也可以用 `scripts/build_appimage.sh` 自行构建。
+无论哪种方式，它都是一个自包含的单文件，自带 Python 和 Node。它在任何机器上的行为完全相同 ——
+自动检测 GPU、驱动系统里已安装的东西，和服务版一模一样。控制台顶部的**聊天标签页**
+在同一个窗口里直接与模型和云端端点对话 —— 聊天同样不需要任何外部程序。
+
+```bash
+# 从 Releases 下载，或自行构建：
+./scripts/build_appimage.sh          # 需要先构建前端（setup.sh 会自动做）
+./LLM-Manager-x86_64.AppImage        # 打开控制台窗口（无桌面的服务器：后台启动，
+                                     #  然后打开 http://localhost:3100）
+```
+
+首次启动只问一次如何保留安装 —— **安装为服务**（登录即启动，与仓库安装一致）、
+**菜单 +  autostart**（保持单文件便携，登录时自动打开窗口）或**仅本次运行**。
+无桌面环境不会被打扰；脚本可用 `LLM_MANAGER_FIRST_RUN=run|autostart|service` 预设答案。
+
+其他命令：`stop`、`status`、`logs`、`start`（刻意后台启动）、`gui`（强制打开
+窗口）、`ports <后端> <前端>`（默认已是 **9100/3100**，不会与经典安装的 9000/3000
+冲突；此命令用于永久改端口），以及
+`install-service` —— 最后这个会切换为
+开机自启的后台服务，和 `setup.sh` 相同。停止 AppImage（关窗口、`stop` 或停止服务）
+会一并卸载它管理的模型、容器和 venv 进程 —— AppImage 全权负责自己这一整套。首次运行会解压到 `~/.local/share/llm-manager`
+（配置和日志都在那里；删除即可重置）。Ubuntu 24.04+ 需在前面加
+`APPIMAGE_EXTRACT_AND_RUN=1`（系统缺少 libfuse2）。
+
 ---
 
 ## 功能

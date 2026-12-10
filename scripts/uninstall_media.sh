@@ -18,9 +18,15 @@ case "$SLUG" in
   wangp)    PATTERNS=("$DIR/wgp.py") ;;
   acestep)  PATTERNS=("$DIR/.venv/bin/acestep") ;;
   localai)  PATTERNS=("$DIR/local-ai") ;;
+  litellm)  PATTERNS=("$DIR/venv/bin/litellm" "$DIR/venv/bin/python.* litellm") ;;
   musicgpt) PATTERNS=("$DIR/musicgpt") ;;
   fugue)    PATTERNS=("$DIR/fugue") ;;
   diffrhythm) PATTERNS=() ;;
+  sglang)   PATTERNS=("$DIR/.venv/bin/sglang" "$DIR/.venv/bin/python -m sglang") ;;
+  tensorrt) PATTERNS=("$DIR/.venv/bin/trtllm-serve" "$DIR/.venv/bin/python -m tensorrt") ;;
+  koboldcpp) PATTERNS=("$DIR/koboldcpp" "$DIR/koboldcpp-nocuda") ;;
+  llamafile) PATTERNS=("$DIR/llamafile") ;;
+  basalt)   PATTERNS=("$DIR/bin/basalt" "$DIR/basalt") ;;
   *) log "ERROR: unknown media backend: $SLUG"; exit 1 ;;
 esac
 

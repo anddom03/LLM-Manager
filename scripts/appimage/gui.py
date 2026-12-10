@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""LLM-Manager — native desktop window for the dashboard.
+
+Opens the existing web UI in an OS window (pywebview). Not a re-implementation:
+the window IS the dashboard, so every feature, language and update of the web
+UI shows up here for free. Closes when the user closes the window; AppRun then
+stops the Manager if this command started it.
+"""
+import argparse
+import os
+import sys
+
+if "--first-run" in sys.argv:
+    # First-launch question; the exit code is the choice (AppRun acts on it):
+    # 0 = just run, 10 = menu+autostart, 11 = install as services.
+    try:
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+    except ImportError:
+        print("Qt unavailable — skipping the first-run question.", file=sys.stderr)
+        sys.exit(0)
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    box = QMessageBox()
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("LLM Manager")
+    box.setText("LLM Manager is installed and running.")
+    box.setInformativeText(
+        "How should it stay available?\n\n"
+        "\u2022 Install as services \u2014 starts by itself at login (recommended)\n"
+        "\u2022 Menu + autostart \u2014 app-menu icon, window opens at login\n"
+        "\u2022 Just run \u2014 nothing kept; start the AppImage by hand"
+    )
+    svc = box.addButton("Install as services", QMessageBox.ButtonRole.AcceptRole)
+    menu = box.addButton("Menu + autostart", QMessageBox.ButtonRole.ActionRole)
+    box.addButton("Just run", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(svc)
+    box.exec()
+    clicked = box.clickedButton()
+    sys.exit(11 if clicked is svc else 10 if clicked is menu else 0)
+
+p = argparse.ArgumentParser()
+p.add_argument("--url", required=True, help="dashboard URL to host")
+p.add_argument("--title", default="LLM-Manager")
+p.add_argument("--width", type=int, default=1360)
+p.add_argument("--height", type=int, default=900)
+a = p.parse_args()
+
+try:
+    import webview
+except ImportError:
+    print("GUI engine missing (expected $HOME_DIR/gui on PYTHONPATH).", file=sys.stderr)
+    sys.exit(1)
+
+# QtWebEngineWidgets MUST be imported before any QCoreApplication exists
+# (Qt hard requirement — importing it later raises ImportError). _style_qt_chrome()
+# creates the QApplication, so this import runs first, at module level.
+try:
+    try:
+        from qtpy.QtWebEngineWidgets import QWebEngineView  # noqa: F401
+    except Exception:
+        from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
+except Exception:
+    QWebEngineView = None  # non-Qt backend (GTK/WebView2) or missing wheel
+
+
+# GUI diagnostics also land in logs/gui.log — the terminal is invisible when
+# the window comes from a desktop entry, and "did the tab bar install?" is
+# the first question in any pop-out report.
+_LOGF = None
+try:
+    import pathlib
+    _logdir = pathlib.Path(os.environ.get("HOME_DIR")
+                           or (pathlib.Path.home() / ".local" / "share" / "llm-manager")
+                           ).joinpath("logs")
+    if _logdir.parent.is_dir():
+        _logdir.mkdir(parents=True, exist_ok=True)
+        _LOGF = open(_logdir / "gui.log", "a", encoding="utf-8", buffering=1)
+except Exception:  # noqa: BLE001  logging is best-effort
+    _LOGF = None
+
+
+def _plog(msg: str) -> None:
+    print(msg, flush=True)
+    if _LOGF:
+        try:
+            import datetime
+            _LOGF.write(f"[{datetime.datetime.now().isoformat(timespec='seconds')}] "
+                        f"{msg}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _style_qt_chrome():
+    """QtWebEngine renders <select> popups and right-click menus as Qt
+    widgets (QMenu), outside the page — the dashboard's theme never reaches
+    them. Out of the box that is a tiny unreadable black box on a white
+    frame (v0.5.415 AppImage report: GPU pickers and other dropdowns).
+    pywebview's Qt backend reuses an existing QApplication, so create one
+    here — on the MAIN thread — and style it app-wide before any window
+    exists; one fix covers every native popup in the app. (Doing this from
+    the pywebview startup callback fails silently: that callback runs on a
+    worker thread, and Qt calls / QTimers started there never run.)"""
+    try:
+        try:
+            from qtpy.QtWidgets import QApplication
+        except ImportError:
+            from PyQt6.QtWidgets import QApplication
+    except ImportError:  # non-Qt backend (GTK/WebView2) — no Qt chrome to style
+        return
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    global _qapp_keep
+    _qapp_keep = app  # GC-ing this QApplication kills the thread's event
+    # dispatcher; QTimers from the webui bridge would then target a dead one
+    try:
+        app.setStyle("Fusion")
+    except Exception:  # noqa: BLE001  unknown style name — keep default
+        pass
+    # QtWebEngine paints its <select> popups with the application PALETTE,
+    # ignoring stylesheets (Qt >= 6.7 draws them itself, not as QMenu) — so
+    # set a dark palette app-wide, plus a QSS for real QMenus (context menus).
+    try:
+        try:
+            from qtpy.QtGui import QColor, QPalette
+        except ImportError:
+            from PyQt6.QtGui import QColor, QPalette
+        pal = app.palette()
+        dark = {
+            "Window": "#26262e", "WindowText": "#e6e6ee",
+            "Base": "#1e1e26", "AlternateBase": "#2c2c36",
+            "Text": "#e6e6ee", "Button": "#2c2c36",
+            "ButtonText": "#e6e6ee", "Highlight": "#4b4b6a",
+            "HighlightedText": "#f0f0f6", "ToolTipBase": "#26262e",
+            "ToolTipText": "#e6e6ee", "PlaceholderText": "#8a8a96",
+        }
+        for role, colour in dark.items():
+            pal.setColor(getattr(QPalette.ColorRole, role), QColor(colour))
+        app.setPalette(pal)
+    except Exception as e:  # noqa: BLE001
+        print(f"[gui] could not set dark palette: {e}", file=sys.stderr,
+              flush=True)
+    app.setStyleSheet(
+        "QMenu { background-color:#26262e; color:#e6e6ee;"
+        " border:1px solid #43434e; padding:6px; }"
+        "QMenu::item { padding:7px 26px; font-size:14px; border-radius:6px; }"
+        "QMenu::item:selected { background-color:#3d3d4c; }"
+        "QMenu::item:disabled { color:#8a8a96; }"
+        "QMenu::separator { height:1px; background:#43434e; margin:5px 8px; }"
+        "QMenu::indicator { width:14px; height:14px; }"
+        "QToolTip { background-color:#26262e; color:#e6e6ee;"
+        " border:1px solid #43434e; padding:4px 8px; }"
+    )
+    _plog("[gui] native popups styled")
+
+
+def _webui_bridge():
+    """js_api object exposed to the page as window.pywebview.api.
+
+    open_webui(url, title): open another local web UI (ComfyUI, Hermes
+    webapp, any service UI) as a TAB OF THIS WINDOW — a real Qt tab bar at
+    the top, the dashboard staying tab 0. The Hermes webapp sends
+    ``frame-ancestors 'none'`` so an in-page iframe is refused; Qt tabs are
+    full views, not frames, and they also keep their session alive while
+    hidden. If the tab bar cannot be installed (non-Qt backend, unexpected
+    pywebview internals) it degrades to the old separate extra windows.
+    js_api calls arrive on pywebview's HTTP thread; Qt widgets must be
+    created on the MAIN thread (same trap as the popup-styling no-op) — so
+    the bridge only queues a queued-connection invoke onto a QObject that
+    lives on the main thread. Only loopback (or the dashboard's own host)
+    may be opened: the bridge is page-callable, and the dashboard should
+    never be baited into rendering some remote site inside the app.
+    """
+    from urllib.parse import urlsplit
+    dash_host = urlsplit(a.url).hostname or ""
+    if QWebEngineView is None:  # page falls back to window.open
+        class _NoQt:
+            def open_webui(self, url, title=""):  # noqa: ARG002
+                return False
+        return _NoQt()
+    view_cls = QWebEngineView  # narrowed: guard above ruled out None
+
+    def _page_bg():
+        try:
+            from qtpy.QtGui import QColor
+        except Exception:  # noqa: BLE001
+            from PyQt6.QtGui import QColor
+        return QColor("#0f1115")  # the dashboard's dark canvas
+
+    _PAGE_BG = _page_bg()
+
+    def _follow_dark(view):
+        """QtWebEngine always reports prefers-color-scheme: light, but the
+        opened UIs (Hermes webui verified) derive their theme from
+        matchMedia. The frontend tags dark-opened URLs with theme=dark;
+        spoof the scheme (and pre-apply .dark) before any page JS runs so
+        the tab matches the dashboard. Verified end to end: the webui
+        renders its exact dark canvas."""
+        try:
+            try:
+                from qtpy.QtWebEngineCore import QWebEngineScript
+            except Exception:  # noqa: BLE001
+                from PyQt6.QtWebEngineCore import QWebEngineScript
+            src = (
+                "(() => { const P='prefers-color-scheme';"
+                "const mm = window.matchMedia.bind(window);"
+                "window.matchMedia = q => String(q).includes(P) ? {"
+                "matches:true, media:String(q), onchange:null,"
+                "addEventListener(){}, removeEventListener(){},"
+                "addListener(){}, removeListener(){}"
+                "} : mm(q);"
+                "const go = () => document.documentElement"
+                " && document.documentElement.classList.add('dark');"
+                "go(); document.addEventListener('DOMContentLoaded', go); })()"
+            )
+            s = QWebEngineScript()
+            s.setName("lm-theme-follow")
+            s.setSourceCode(src)
+            ip = getattr(QWebEngineScript.InjectionPoint, "DocumentCreation", None)
+            if hasattr(s, "setInjectionPoint"):
+                s.setInjectionPoint(ip)
+            else:  # older bindings
+                s.setInjectionPoints(ip)
+            s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            view.page().scripts().insert(s)
+        except Exception as e:  # noqa: BLE001
+            _plog(f"[gui] theme follow failed: {e}")
+
+    try:
+        try:
+            from qtpy.QtCore import Q_ARG, QMetaObject, QObject, Qt, QTimer, QUrl, pyqtSlot
+            from qtpy.QtWidgets import QMainWindow, QTabBar, QTabWidget
+        except ImportError:
+            from PyQt6.QtCore import Q_ARG, QMetaObject, QObject, Qt, QTimer, QUrl, pyqtSlot
+            from PyQt6.QtWidgets import QMainWindow, QTabBar, QTabWidget
+    except Exception:
+        class _NoQt:
+            def open_webui(self, url, title=""):  # noqa: ARG002
+                return False
+        return _NoQt()
+
+    windows = {}  # url -> QMainWindow (legacy fallback, reuse + keep refs)
+
+    class Launcher(QObject):
+        def __init__(self):
+            super().__init__()
+            self.tabs = None       # QTabWidget once installed over the dashboard
+            self.home = None       # the dashboard's own WebView (never closable)
+            self.webtabs = {}      # netloc -> QWebEngineView (one tab per host)
+
+        # -- tab bar -------------------------------------------------------
+        def watch_for_window(self):
+            """Poll for pywebview's Qt BrowserView, then tabify the window."""
+            try:
+                from webview.platforms.qt import BrowserView
+                insts = list(BrowserView.instances.values())
+            except Exception:
+                insts = []
+            if insts:
+                self._tabify(insts[0])
+            else:
+                QTimer.singleShot(150, self.watch_for_window)
+
+        def _tabify(self, host_window):
+            try:
+                home = host_window.takeCentralWidget()
+                if home is None:
+                    return
+                tabs = QTabWidget(host_window)
+                tabs.setDocumentMode(True)
+                tabs.setTabsClosable(True)
+                tabs.setMovable(True)
+                tabs.setTabBarAutoHide(True)   # bar appears once a 2nd tab opens
+                tabs.addTab(home, "Manager")
+                tabs.tabBar().setTabButton(0, QTabBar.RightSide, None)  # permanent
+                tabs.tabBar().setStyleSheet(
+                    "QTabBar::tab { padding: 7px 20px; min-width: 90px;"
+                    " background: #23232b; color: #b9b9c6;"
+                    " border: 1px solid #34343e; border-bottom: none;"
+                    " border-top-left-radius: 8px; border-top-right-radius: 8px;"
+                    " margin-right: 3px; }"
+                    "QTabBar::tab:selected { background: #2e2e38; color: #f0f0f6; }"
+                    "QTabBar::close-button { subcontrol-position: right; }")
+                self.home = home
+                self.tabs = tabs
+                tabs.tabCloseRequested.connect(self._close)
+                host_window.setCentralWidget(tabs)
+                _plog("[gui] tab bar installed over the dashboard")
+            except Exception as e:  # noqa: BLE001
+                _plog(f"[gui] tabify failed, using extra windows: {e}")
+
+        def _close(self, i):
+            w = self.tabs.widget(i)
+            if w is self.home:
+                return  # the Manager tab is permanent
+            for k, v in list(self.webtabs.items()):
+                if v is w:
+                    del self.webtabs[k]
+            self.tabs.removeTab(i)
+            w.deleteLater()
+
+        # -- opening -------------------------------------------------------
+        @pyqtSlot(str, str)
+        def open(self, url, title):
+            o = urlsplit(url)
+            host = o.hostname or ""
+            if o.scheme not in ("http", "https") or not (
+                host in ("localhost", "127.0.0.1", "::1") or host == dash_host
+            ):
+                _plog(f"[gui] refused non-local webui url: {url}")
+                return
+            if self.tabs is not None:
+                key = o.netloc
+                view = self.webtabs.get(key)
+                if view is not None:
+                    self.tabs.setCurrentWidget(view)  # live session, no reload
+                    return
+                view = view_cls()
+                try:  # dark canvas while the page paints (avoids white flash)
+                    view.setBackgroundColor(_PAGE_BG)
+                except Exception:  # noqa: BLE001
+                    pass
+                if "theme%3Ddark" in url or "theme=dark" in url:
+                    _follow_dark(view)
+                self.tabs.addTab(view, title or host)
+                self.tabs.setCurrentWidget(view)
+                view.load(QUrl(url))
+                self.webtabs[key] = view
+                _plog(f"[gui] webui tab opened: {url}")
+                return
+            # fallback: the old extra-window behaviour
+            w = windows.get(url)
+            if w is not None:
+                try:
+                    w.raise_()
+                    w.activateWindow()
+                except RuntimeError:  # closed between destroy and GC
+                    windows.pop(url, None)
+                else:
+                    return
+            w = QMainWindow()
+            view = view_cls(w)
+            try:
+                view.setBackgroundColor(_PAGE_BG)
+            except Exception:  # noqa: BLE001
+                pass
+            if "theme%3Ddark" in url or "theme=dark" in url:
+                _follow_dark(view)
+            w.setCentralWidget(view)
+            w.setWindowTitle(title or url)
+            w.resize(1200, 800)
+            w.destroyed.connect(lambda: windows.pop(url, None))
+            windows[url] = w
+            view.load(QUrl(url))
+            w.show()
+            _plog(f"[gui] webui window opened: {url}")
+
+    launcher = Launcher()  # created on the main thread -> queued slots run there
+    QTimer.singleShot(100, launcher.watch_for_window)
+
+    # Self-test hook (CI/offscreen): open a tab after startup and snapshot
+    # the window. Never set in normal use.
+    test_url = os.environ.get("LM_GUI_TEST_OPEN")
+    if test_url:
+                # Drive the real surface the dashboard button uses — page JS calling
+        # window.pywebview.api.open_webui — so a failure in bridge injection
+        # shows up here instead of hiding behind a direct launcher.open().
+        # evaluate_js blocks waiting for the page, so run it off the Qt
+        # main thread.
+        def _via_page():
+            w = globals().get("win")
+            try:
+                r = w.evaluate_js(
+                    "window.pywebview?.api?.open_webui"
+                    f" ? window.pywebview.api.open_webui({test_url!r}, 'Test tab')"
+                    ": 'NO_BRIDGE'")
+                _plog(f"[gui] page-bridge test -> {r}")
+            except Exception as e:  # noqa: BLE001
+                _plog(f"[gui] page-bridge test failed: {e}")
+
+        def _fire():
+            import threading
+            threading.Thread(target=_via_page, daemon=True).start()
+        QTimer.singleShot(3000, _fire)
+        shot = os.environ.get("LM_GUI_TEST_SHOT")
+        if shot:
+            def _snap():
+                try:
+                    from webview.platforms.qt import BrowserView
+                    inst = list(BrowserView.instances.values())[0]
+                    inst.grab().save(shot)
+                    _plog(f"[gui] test screenshot -> {shot}")
+                except Exception as e:  # noqa: BLE001
+                    _plog(f"[gui] test screenshot failed: {e}")
+            QTimer.singleShot(8000, _snap)
+
+    class Bridge:
+        def open_webui(self, url, title=""):
+            if not str(url).startswith(("http://", "https://")):
+                return False
+            QMetaObject.invokeMethod(
+                launcher, "open", Qt.ConnectionType.QueuedConnection,
+                Q_ARG(str, str(url)), Q_ARG(str, str(title or "")))
+            return True
+
+    return Bridge()
+
+
+try:
+    _style_qt_chrome()
+    win = webview.create_window(
+        a.title, a.url, width=a.width, height=a.height, resizable=True,
+        js_api=_webui_bridge(),
+    )
+    webview.start()  # blocks until the window is closed
+except Exception as e:  # noqa: BLE001
+    print(f"Could not open the GUI window: {e}", file=sys.stderr)
+    print("Try QT_QPA_PLATFORM=xcb (X11) or =wayland, depending on your session.",
+          file=sys.stderr)
+    sys.exit(1)

@@ -1,0 +1,46 @@
+// "Open UI" routing. In a browser these buttons open a new tab as always.
+// Inside the AppImage's native window (pywebview), the GUI exposes a js_api
+// bridge (window.pywebview.api.open_webui) that opens the URL as a TAB at
+// the top of the app window (Qt views, not iframes — Hermes webapp sends
+// frame-ancestors 'none'). pywebview injects
+// the api asynchronously; anything clicked before 'pywebviewready' just gets
+// the browser fallback, which pywebview also turns into a window.
+type PyBridge = {
+  open_webui?: (url: string, title?: string) => Promise<unknown> | unknown;
+};
+declare global {
+  interface Window {
+    pywebview?: { api?: PyBridge };
+  }
+}
+
+export function isInApp(): boolean {
+  return typeof window !== 'undefined' && !!window.pywebview?.api?.open_webui;
+}
+
+// Theme follow-through: the dashboard's dark/light choice is carried into the
+// opened UI (0.5.431). Webapp launch links smuggle the final URL's query in a
+// fragment param (`...launch#ticket=X&query=%3Fprofile%3D...` -> decoded and
+// appended as `?profile=...`), and the WebUI honors a `theme` query param
+// (verified: it persists to its own theme store). Plain service URLs (e.g.
+// ComfyUI) take `?theme=dark` directly; unknown params are inert.
+export function themedUrl(url: string): string {
+  if (typeof document === 'undefined') return url;
+  const theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+  if (url.includes('query=%3F')) {
+    return url.replace('query=%3F', `query=%3Ftheme%3D${theme}%26`);
+  }
+  if (url.includes('/webapp/launch#')) {
+    return `${url}&query=%3Ftheme%3D${theme}`;
+  }
+  return `${url}${url.includes('?') ? '&' : '?'}theme=${theme}`;
+}
+
+export function openWebUI(url: string, title = ''): void {
+  const themed = themedUrl(url);
+  if (isInApp()) {
+    void window.pywebview!.api!.open_webui!(themed, title);
+    return;
+  }
+  window.open(themed, '_blank', 'noopener');
+}
