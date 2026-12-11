@@ -1406,17 +1406,22 @@ def detect_openviking(profile=''):
     provider = _hermes_memory_provider(profile)
     out['hermes_configured'] = (provider == 'openviking')
     # When the server package was last installed/updated (its own venv)
+    venv_present = False
     try:
         infos = sorted((Path.home() / '.openviking' / 'venv').glob('lib/python*/site-packages/openviking-*.dist-info'),
                        key=lambda p: p.stat().st_mtime)
         if infos:
             out['installed_at'] = _iso_mtime(infos[-1])
+            venv_present = True
     except OSError:
         pass
-    out['installed'] = out['server'] and out['plugin'] and out['hermes_configured']
+    # 'installed' must survive the card's Stop toggle: venv on disk is the
+    # install evidence; server health is the RUN state shown separately.
+    out['running'] = out['server']
+    out['installed'] = (out['server'] or venv_present) and out['plugin'] and out['hermes_configured']
     if not out['installed']:
         missing = []
-        if not out['server']:
+        if not (out['server'] or venv_present):
             missing.append('server')
         if not out['plugin']:
             missing.append('Hermes plugin')
@@ -1424,6 +1429,27 @@ def detect_openviking(profile=''):
             missing.append('Hermes memory config')
         out['detail'] = 'missing: ' + ', '.join(missing) if missing else ''
     return out
+
+
+OPENVIKING_UNITS = ('openviking-server.service', 'openviking-embed.service')
+
+
+def openviking_toggle(action):
+    """Card power toggle: systemctl --user start/stop the OpenViking units.
+    The services are systemd-managed (NOT Manager children), so closing the
+    dashboard/AppImage never touches them — this toggle is the on/off switch.
+    Returns (ok, error)."""
+    if action not in ('start', 'stop'):
+        return None, 'action must be start or stop'
+    if not shutil.which('systemctl'):
+        return None, 'systemctl is not available'
+    # Unit order: start embedder first (server wants it up), stop server first
+    # (so nothing calls the embedder mid-teardown).
+    units = list(reversed(OPENVIKING_UNITS)) if action == 'start' else list(OPENVIKING_UNITS)
+    rc, txt = _run(['systemctl', '--user', action] + units, timeout=60)
+    if rc != 0:
+        return None, (txt or f'systemctl --user {action} failed').strip()[:300]
+    return True, None
 
 
 def _hermes_profile_home(profile=''):
@@ -1489,6 +1515,186 @@ def _detect_vcc_home(home):
         except Exception:
             pass
     return out
+
+
+# --- SearXNG (self-hosted metasearch for agents) ----------------------------
+# A Manager-managed Docker container: 'installed' = the container exists,
+# 'running' = docker says Up AND the JSON search API answers. It deliberately
+# lives under the Docker daemon (restart=unless-stopped), NOT as a Manager
+# child: closing the dashboard/AppImage or stop --all never touches it —
+# only the card's Start/Stop toggle (or uninstall) does.
+SEARXNG_CONTAINER = 'llm-manager-searxng'
+SEARXNG_DIR = Path.home() / '.llm-manager' / 'searxng'
+SEARXNG_PORT = 8899  # the port convention Local Research Agents expects
+
+
+def detect_searxng():
+    out = {'installed': False, 'running': False, 'api_ok': False,
+           'docker': bool(shutil.which('docker')),
+           'port': SEARXNG_PORT, 'container': SEARXNG_CONTAINER,
+           'dir': str(SEARXNG_DIR)}
+    if not out['docker']:
+        return out
+    rc, txt = _run(['docker', 'ps', '-a', '--filter', f'name=^/{SEARXNG_CONTAINER}$',
+                    '--format', '{{.Status}}'], timeout=10)
+    if rc != 0 or not txt.strip():
+        return out
+    out['installed'] = True
+    out['running'] = txt.strip().split(maxsplit=1)[0] == 'Up'
+    if out['running']:
+        _, txt2 = _run(['curl', '-s', '-m', '4',
+                        f'http://127.0.0.1:{SEARXNG_PORT}/search?q=test&format=json'],
+                       timeout=8)
+        out['api_ok'] = '"results"' in txt2
+    return out
+
+
+def searxng_toggle(action):
+    """Card power toggle: docker start/stop the container. Returns (ok, error)."""
+    if action not in ('start', 'stop'):
+        return None, 'action must be start or stop'
+    docker = shutil.which('docker')
+    if not docker:
+        return None, 'Docker is not available'
+    rc, txt = _run([docker, action, SEARXNG_CONTAINER], timeout=30)
+    if rc != 0:
+        return None, (txt or f'docker {action} failed').strip()[:300]
+    return True, None
+
+
+def searxng_engines():
+    """Engine catalog for the card: the image's default engine list (cached on
+    the host at first read, so the panel also works while stopped) merged with
+    the host settings.yml overrides. Returns ({'engines': [...]}, error)."""
+    cache = SEARXNG_DIR / 'engines_cache.json'
+    defaults = None
+    docker = shutil.which('docker')
+    if docker:
+        # The image ships the searx package at /usr/local/searxng; the default
+        # exec python can't import it, so read the bundled settings.yml by path.
+        rc, txt = _run([docker, 'exec', SEARXNG_CONTAINER, 'cat',
+                        '/usr/local/searxng/searx/settings.yml'], timeout=40)
+        if rc == 0:
+            try:
+                data = yaml.safe_load(txt) or {}
+                defs = [e for e in (data.get('engines') or [])
+                        if isinstance(e, dict) and e.get('name')]
+                if defs:
+                    defaults = defs
+                    try:
+                        cache.write_text(json.dumps(defs), encoding='utf-8')
+                    except OSError:
+                        pass
+            except yaml.YAMLError:
+                pass
+    if defaults is None and cache.exists():
+        try:
+            defaults = json.loads(cache.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            defaults = None
+    if not defaults:
+        return None, 'could not read the engine list (start SearXNG once to load it)'
+    overrides = {}
+    sp = SEARXNG_DIR / 'settings.yml'
+    if sp.exists():
+        try:
+            hdata = yaml.safe_load(sp.read_text(encoding='utf-8')) or {}
+            for e in (hdata.get('engines') or []):
+                if isinstance(e, dict) and e.get('name'):
+                    overrides[str(e['name'])] = bool(e.get('disabled'))
+        except (OSError, yaml.YAMLError):
+            pass
+    engines = []
+    seen = set()
+    for e in defaults:
+        name = str(e['name'])
+        if name in seen:
+            continue
+        seen.add(name)
+        engines.append({'name': name,
+                        'disabled': overrides.get(name, bool(e.get('disabled'))),
+                        'categories': [str(c) for c in (e.get('categories') or [])][:5],
+                        'overridden': name in overrides})
+    return {'engines': engines}, None
+
+
+def _searxng_fix_dir_perms():
+    """The SearXNG entrypoint chowns /etc/searxng (the host settings dir) to
+    the image user (uid 977) on every container start, so the manager user
+    can't rewrite settings.yml. Restore host ownership — via docker exec as
+    root when running, a throwaway container when stopped. Returns bool."""
+    docker = shutil.which('docker')
+    if not docker:
+        return False
+    uid, gid = os.getuid(), os.getgid()
+    rc, out = _run([docker, 'ps', '--filter', f'name=^/{SEARXNG_CONTAINER}$',
+                    '--format', '{{.Names}}'], timeout=15)
+    if rc == 0 and out.strip():
+        rc2, _ = _run([docker, 'exec', '-u', '0', SEARXNG_CONTAINER, 'chown',
+                       '-R', f'{uid}:{gid}', '/etc/searxng'], timeout=20)
+        return rc2 == 0
+    rc3, out3 = _run([docker, 'ps', '-a',
+                      '--filter', f'name=^/{SEARXNG_CONTAINER}$',
+                      '--format', '{{.Names}}'], timeout=15)
+    if rc3 == 0 and out3.strip():
+        rc4, _ = _run([docker, 'run', '--rm', '--entrypoint', 'sh',
+                       '-v', f'{SEARXNG_DIR}:/fix', 'searxng/searxng:latest',
+                       '-c', f'chown -R {uid}:{gid} /fix'], timeout=60)
+        return rc4 == 0
+    return False
+
+
+def searxng_set_engines(updates):
+    """Apply [{name, disabled}, ...] to the host settings.yml and restart the
+    container only if it was running (a stopped SearXNG stays stopped).
+    Returns ({'updated': n, 'restarted': bool}, error)."""
+    if not isinstance(updates, list) or not updates:
+        return None, 'updates must be a non-empty list'
+    sp = SEARXNG_DIR / 'settings.yml'
+    if not sp.exists():
+        return None, 'SearXNG settings not found — install SearXNG first'
+    try:
+        data = yaml.safe_load(sp.read_text(encoding='utf-8')) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        return None, f'settings.yml unreadable: {exc}'
+    engines: list = [e for e in (data.get('engines') or []) if isinstance(e, dict)]
+    by_name: dict = {str(e.get('name')): e for e in engines if e.get('name')}
+    n = 0
+    for u in updates[:300]:
+        if not isinstance(u, dict):
+            continue
+        name = str(u.get('name') or '').strip()
+        if not name:
+            continue
+        e = by_name.get(name)
+        if e is None:
+            e = {'name': name}
+            engines.append(e)
+            by_name[name] = e
+        e['disabled'] = bool(u.get('disabled'))
+        n += 1
+    if not n:
+        return None, 'no valid engine names in updates'
+    data['engines'] = engines
+    try:
+        sp.write_text(yaml.safe_dump(data, sort_keys=False), encoding='utf-8')
+    except OSError:
+        # Container re-owns the dir at start (uid 977) — take it back and retry.
+        if not _searxng_fix_dir_perms():
+            return None, 'could not write settings.yml (permissions)'
+        try:
+            sp.write_text(yaml.safe_dump(data, sort_keys=False), encoding='utf-8')
+        except OSError as exc:
+            return None, f'could not write settings.yml: {exc}'
+    restarted = False
+    docker = shutil.which('docker')
+    if docker:
+        rc, out = _run([docker, 'ps', '--filter', f'name=^/{SEARXNG_CONTAINER}$',
+                        '--format', '{{.Names}}'], timeout=15)
+        if rc == 0 and out.strip():  # only restart if it was actually running
+            rc2, _ = _run([docker, 'restart', SEARXNG_CONTAINER], timeout=90)
+            restarted = rc2 == 0
+    return {'updated': n, 'restarted': restarted}, None
 
 
 def detect_vcc(profile=''):
@@ -1865,6 +2071,8 @@ def _build_install_cmd(kind, params):
     elif kind == 'ollama':
         d = os.path.expanduser(params.get('dir') or '~/ollama')
         return ['bash', str(SCRIPTS_DIR / 'install_ollama.sh'), d]
+    elif kind == 'searxng':
+        return ['bash', str(SCRIPTS_DIR / 'install_searxng.sh')]
     elif kind in MEDIA_BACKENDS:
         d = os.path.expanduser(params.get('dir') or MEDIA_BACKENDS[kind]['dir'])
         return ['bash', str(SCRIPTS_DIR / f'install_{kind}.sh'), d]
@@ -1939,7 +2147,7 @@ _UPDATE_ALL_NAMES = {
     'hermes': 'Hermes', 'openviking': 'OpenViking', 'comfyui': 'ComfyUI',
     'qwen': 'Qwen Code', 'codex': 'Codex CLI', 'aider': 'Aider',
     'opencode': 'OpenCode', 'openclaw': 'OpenClaw', 'openhands': 'OpenHands',
-    'intel': 'Brains & Tools',
+    'intel': 'Brains & Tools', 'searxng': 'SearXNG',
 }
 
 
@@ -1981,6 +2189,7 @@ def _update_all_targets():
         ('openclaw', detect_openclaw),
         ('openhands', detect_openhands),
         ('intel', lambda: detect_intel_venv()),
+        ('searxng', detect_searxng),
     ]
     targets = []
     for kind, probe in probes:
@@ -2375,7 +2584,10 @@ def start_strata_download_job(params):
     # the duration (Strata allows one engine per volume) and restart it after —
     # the script handles both, and always brings the service back up.
     try:
-        _svc_cfg = json.loads((Path(__file__).parent / 'config' / 'services.json').read_text())
+        # Same shared config tree the backend uses (LLM_MANAGER_CONFIG_DIR).
+        _cfg_dir = Path(os.environ.get('LLM_MANAGER_CONFIG_DIR')
+                        or (Path(__file__).parent / 'config'))
+        _svc_cfg = json.loads((_cfg_dir / 'services.json').read_text())
     except Exception:
         _svc_cfg = {}
     service_key = key if _svc_cfg.get(key) else ''
@@ -3303,6 +3515,8 @@ def start_uninstall_job(kind, params):
     elif kind == 'ollama':
         d = os.path.expanduser(params.get('dir') or '~/ollama')
         cmd = ['bash', str(SCRIPTS_DIR / 'uninstall_ollama.sh'), d]
+    elif kind == 'searxng':
+        cmd = ['bash', str(SCRIPTS_DIR / 'uninstall_searxng.sh')]
     elif kind in MEDIA_BACKENDS:
         d = os.path.expanduser(params.get('dir') or MEDIA_BACKENDS[kind]['dir'])
         cmd = ['bash', str(SCRIPTS_DIR / 'uninstall_media.sh'), kind, d]

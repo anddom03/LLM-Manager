@@ -12,21 +12,17 @@ import { LiveBenchCard } from '@/components/dashboard/livebench-card';
 import { Orderable } from '@/components/dashboard/orderable';
 import { LogsViewer } from '@/components/dashboard/logs-viewer';
 import { AddServiceDialog } from '@/components/dashboard/add-service-dialog';
-import { LanguageToggle } from '@/components/dashboard/language-toggle';
-import { ThemeToggle } from '@/components/dashboard/theme-toggle';
-import { UpdaterButton } from '@/components/dashboard/updater-button';
 import { UpdateAllButton } from '@/components/dashboard/update-all-button';
 import { BenchmarkCenterButton } from '@/components/dashboard/benchmark-center';
-import { StackBackupButtons } from '@/components/dashboard/stack-backup-buttons';
 import { AlertsButton } from '@/components/dashboard/alerts-button';
+import { SettingsButton } from '@/components/dashboard/settings-button';
 import { ModelsMenu } from '@/components/dashboard/models-menu';
-import { ChatTab } from '@/components/dashboard/chat-tab';
 import { InstallerSection } from '@/components/dashboard/installer-section';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { Toaster } from '@/components/ui/sonner';
 import { useState, useEffect, useRef } from 'react';
-import { Server, MessageSquare, PowerOff, Plus } from 'lucide-react';
+import { Server, PowerOff, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { getApiUrl } from '@/lib/api-config';
 import { useLang } from '@/lib/i18n';
@@ -200,20 +196,10 @@ export default function DashboardPage() {
   const [stopAllLoading, setStopAllLoading] = useState(false);
   const [showAddService, setShowAddService] = useState(false);
 
-  // Dashboard | Chat tabs: Chat talks to /api/chat inside the dashboard —
-  // no harness, no extra window — so the AppImage is fully self-contained
-  // for chatting. Choice persists (restored after mount: SSR has no
-  // localStorage, reading it in the initializer desyncs hydration).
-  const [tab, setTab] = useState<'dashboard' | 'chat'>('dashboard');
-  useEffect(() => {
-    try {
-      if (localStorage.getItem('dashboard.tab') === 'chat') setTab('chat');
-    } catch {}
-  }, []);
-  const pickTab = (x: 'dashboard' | 'chat') => {
-    setTab(x);
-    try { localStorage.setItem('dashboard.tab', x); } catch {}
-  };
+  // The Dashboard|Chat toggle is gone (user, 2026-12-10): chats launch as
+  // tabs — the sidebar's MODEL CHATS rows open the Hermes Webapp (an in-app
+  // tab in the AppImage, a browser tab otherwise) — so the inline chat pane
+  // had no reason to share the header with Model Services.
   const handleStopAll = async () => {
     if (!confirm(t('page.unloadAllConfirm'))) {
       return;
@@ -228,6 +214,14 @@ export default function DashboardPage() {
           .filter(([, r]) => r.success)
           .map(([k]) => k);
         toast.success(t('page.unloaded', { list: stopped.length ? stopped.join(', ') : t('page.nothingStopped') }));
+        // Force-purge summary (app.py _purge_strays): service-card stragglers
+        // and container weight-caches that the graceful stop left behind.
+        const purge = result.purge || {};
+        const nProcs = (purge.killed || []).length;
+        const nConts = (purge.containers || []).length;
+        if (nProcs || nConts) {
+          toast.info(t('page.purged', { procs: nProcs, conts: nConts, freed: purge.freed_gb ?? 0 }));
+        }
       } else {
         toast.error(t('page.unloadAllFailed', { msg: result.message }));
       }
@@ -354,37 +348,19 @@ export default function DashboardPage() {
         <div className="space-y-3">
           <section>
             {/* One top bar: the section title + Add service on the left, and
-                every page control on a single line to the right — the two
-                style pickers, language, the manager updater, Hugging Face and
-                Unload all. (The style/language/updater cluster used to wrap to
-                a second line below Hugging Face, costing a row of height.)
-                flex-wrap keeps the row usable on narrow screens, and Unload
-                all stays at the far right, away from the other controls. */}
+                the page controls on a single line to the right — Update All,
+                Alerts, a single Settings button (the manager updater, backup,
+                the style pickers, the manager log and the unload-on-quit
+                policy live inside its dialog now — declutter) and
+                Unload all. The language pill now sits in the sidebar under
+                the Getting Started pill (user, 2026-12-10). flex-wrap keeps the row usable on narrow screens,
+                and Unload all stays at the far right. */}
             {/* No per-row nudges: collapsed main already has pl-11 so the
                 title and cards line up clear right of the parked arrow. */}
             <div className="flex flex-wrap items-center gap-2 mb-2">
-              <div className="flex items-center gap-0.5 rounded-lg border border-border bg-card p-0.5">
-                <button
-                  onClick={() => pickTab('dashboard')}
-                  className={`h-7 px-2.5 rounded-md text-xs cursor-pointer ${tab === 'dashboard' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                >
-                  {t('page.tabDashboard')}
-                </button>
-                <button
-                  onClick={() => pickTab('chat')}
-                  className={`h-7 px-2.5 rounded-md text-xs cursor-pointer ${tab === 'chat' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                >
-                  {t('chat.tab')}
-                </button>
-              </div>
-              {tab === 'chat' ? (
-                <MessageSquare className="h-5 w-5 text-primary" />
-              ) : (
-                <Server className="h-5 w-5 text-primary" />
-              )}
-              <h2 className="text-xl font-display font-bold text-foreground">{tab === 'chat' ? t('chat.tabTitle') : t('page.modelServices')}</h2>
-              {tab === 'dashboard' && (
-                <Button
+              <Server className="h-5 w-5 text-primary" />
+              <h2 className="text-xl font-display font-bold text-foreground">{t('page.modelServices')}</h2>
+              <Button
                   size="sm"
                   variant="outline"
                   onClick={() => setShowAddService(true)}
@@ -393,22 +369,18 @@ export default function DashboardPage() {
                   <Plus className="h-3 w-3" />
                   {t('page.addService')}
                 </Button>
-              )}
               <div className="ml-auto flex flex-wrap items-center gap-1.5">
                 <BenchmarkCenterButton />
                 <UpdateAllButton />
-                <StackBackupButtons />
                 <AlertsButton />
-                <ThemeToggle />
-                <LanguageToggle />
-                <UpdaterButton />
+                <SettingsButton />
                 <ModelsMenu />
                 <Button
                   size="sm"
                   variant="destructive"
                   onClick={handleStopAll}
                   disabled={stopAllLoading}
-                  title={t('page.unloadAll')}
+                  title={t('page.unloadAllTip')}
                   className="h-7 gap-1 px-2 text-[11px]"
                 >
                   <PowerOff className="h-3 w-3" />
@@ -419,9 +391,7 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            {tab === 'chat' ? (
-              <ChatTab services={services || null} />
-            ) : servicesLoading ? (
+            {servicesLoading ? (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 <Skeleton className="h-64 rounded-xl" />
                 <Skeleton className="h-64 rounded-xl" />

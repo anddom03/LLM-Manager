@@ -7,6 +7,7 @@ A web management system for managing and monitoring LLM model services
 from flask import Flask, render_template, jsonify, request, send_file
 from flask_cors import CORS
 import subprocess
+import hashlib
 import os
 import sys
 import atexit
@@ -24,7 +25,7 @@ from datetime import datetime, date
 from pathlib import Path
 
 from loaders import all_loaders, get_loader
-from loaders.base import next_free_port, make_service_key, _scripts_dir, tail_file
+from loaders.base import next_free_port, make_service_key, _scripts_dir, service_key_file, tail_file
 from loaders.hardware import host_profile
 import platform_compat as pc
 import basalt_tools
@@ -184,7 +185,17 @@ def _parse_prom(text):
     return out, buckets
 
 # Load service config from the config file
-CONFIG_FILE = Path(__file__).parent / 'config' / 'services.json'
+#
+# ONE shared config tree. Every Manager variant (installer service, AppImage
+# private stack, AppImage install-service units) is pointed at the same
+# directory with LLM_MANAGER_CONFIG_DIR, so the same cards/ports/profiles
+# are the source of truth whichever one runs — a card created or edited on
+# one Manager is live on the other. Unset (plain repo/dev runs) keeps the
+# historic config/ directory next to the code.
+CONFIG_DIR = Path(os.environ.get('LLM_MANAGER_CONFIG_DIR')
+                  or (Path(__file__).resolve().parent / 'config'))
+CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+CONFIG_FILE = CONFIG_DIR / 'services.json'
 
 def load_services_config():
     """Load the service configuration"""
@@ -194,6 +205,39 @@ def load_services_config():
     return {}
 
 SERVICES = load_services_config()
+
+
+def _reconcile_service_keys():
+    """Make every stored card's API key the one its start script will read.
+
+    Strata/Radiance bake a per-card key into the container, and clients (Hermes,
+    the chat page) read it from the card in services.json. Those files used to
+    live next to the code, so the installed Manager and the AppImage each held a
+    different key for the same card: the container came up with one, Hermes sent
+    the other, and the chat answered nothing but HTTP 401. The key file now lives
+    in the shared config tree; this pass re-points any card still reading a
+    per-tree file and heals a file that disagrees with its card.
+    """
+    for key, svc in SERVICES.items():
+        api_key = (svc.get('api_key') or '').strip()
+        if not api_key:
+            continue
+        loader = str(svc.get('loader') or '')
+        if loader not in ('strata', 'radiance'):
+            continue
+        try:
+            path = service_key_file(loader, key)
+            if os.path.exists(path) and open(path).read().strip() == api_key:
+                continue
+            with open(path, 'w') as f:
+                f.write(api_key)
+            os.chmod(path, 0o600)
+            print(f"service key: {key} -> {path} (card value wins, shared tree)", flush=True)
+        except Exception as e:
+            print(f"service key reconcile failed for {key}: {e}", flush=True)
+
+
+_reconcile_service_keys()
 
 def _rocm_smi():
     """Resolve rocm-smi to an absolute path — systemd user services get a minimal PATH (/usr/bin:/bin) that lacks /opt/rocm/bin."""
@@ -819,7 +863,7 @@ def save_services_config():
 # Sidebar chat-button order. Lives server-side (NOT browser localStorage) so
 # the order survives a reboot/ephemeral profile and is identical from every
 # machine and browser that opens the dashboard.
-CHAT_ORDER_FILE = Path(__file__).parent / 'config' / 'chat_order.json'
+CHAT_ORDER_FILE = CONFIG_DIR / 'chat_order.json'
 
 # The chat-list order covers BOTH service cards and the sidebar media
 # launcher rows (comfyui, radiance, paiton-<slug>, backend-<slug>) so any
@@ -873,7 +917,7 @@ def set_chat_order():
 # flat list of card ids the user can shuffle with the ↑ handle on each card.
 # The service card is deliberately NOT orderable (it stays at the top).
 # Unknown ids are dropped, so a card removed later just vanishes from the file.
-CARD_ORDER_FILE = Path(__file__).parent / 'config' / 'card_order.json'
+CARD_ORDER_FILE = CONFIG_DIR / 'card_order.json'
 CARD_ORDER_LEFT = ('comfy', 'backend', 'frontend', 'system', 'media')
 CARD_ORDER_RIGHT = ('totals', 'throughput', 'benchmark', 'livebench')
 
@@ -3414,6 +3458,12 @@ echo "Starting service, log: {log_file}"
                     **service.get('default_params', {}),
                     'port': port,
                     'gpus': gpus,
+                    # The card's stored key wins over any key file: clients
+                    # (Hermes, the chat page, strata connect) already dial with
+                    # it, and a re-generated script must not mint or adopt a
+                    # different one — that mismatch is what made every chat on
+                    # the card answer 401.
+                    'existing_key': service.get('api_key', ''),
                     # vLLM/llama_cpp bake the YaRN factor into the script when
                     # the chosen context is above the model's native window.
                     'native_window': _model_native_window(service['model'], service),
@@ -3685,8 +3735,119 @@ def _stop_all_local(shutdown=False):
 
 @app.route('/api/stop_all', methods=['POST'])
 def stop_all():
-    """Stop ALL services (unload every model). Used by the top-of-page 'Unload all' button."""
-    return jsonify({'success': True, 'results': _stop_all_local()})
+    """Stop ALL services (unload every model), then force-purge stragglers.
+    Used by the top-of-page 'Unload all' button. The graceful stop scripts
+    don't always reclaim everything: llama.cpp/vLLM children can survive their
+    service wrapper, and engine containers (Strata/Paiton) hold tens of GB of
+    shared-memory weight caches that persist until the container itself stops
+    — a reboot would do it, this button is the no-reboot version (user,
+    2026-12-10). The purge summary rides along so the UI can say what died
+    and how much RAM came back."""
+    results = _stop_all_local()
+    return jsonify({'success': True, 'results': results, 'purge': _purge_strays()})
+
+
+# Never touch these even if a pattern matches (the Manager's own stack, and
+# the Hermes agent — its profile name can contain 'strata').
+PURGE_EXCLUDES = ('shim.py', '/app/app.py', 'gui.py', 'media_gallery.py',
+                  'hermes', 'node_modules')
+
+def _shmem_kb():
+    try:
+        with open('/proc/meminfo') as f:
+            for ln in f:
+                if ln.startswith('Shmem:'):
+                    return int(ln.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+def _purge_strays(dry_run=False):
+    """Force-kill leftover model backends after a graceful stop-all.
+
+    Scoped strictly to the service cards: for every tracked service we use
+    its own process_pattern (same regex the status card uses) and its own
+    container_name — no free-for-all signature sweep, so unrelated
+    strata/venv processes are never touched. llama.cpp/vLLM children can
+    survive their stop script, and engine containers hold tens of GB of
+    shared-memory weight caches that persist until the container itself
+    stops (a reboot would do it; this button is the no-reboot version,
+    user 2026-12-10). Process kills are same-UID only and exclude our own
+    tree; reports freed Shmem — that's where MoE caches live."""
+    before = _shmem_kb()
+    keep, me = {os.getpid(), os.getppid()}, os.getpid()
+    p = me
+    for _ in range(16):  # ancestor chain: never kill our own launcher
+        try:
+            p = int(open(f'/proc/{p}/stat').read().split(')')[-1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+        if p <= 1:
+            break
+        keep.add(p)
+    my_uid = os.getuid()
+    killed = []
+    for key, service in SERVICES.items():
+        pattern = service.get('process_pattern')
+        if not pattern:
+            continue
+        try:
+            rx = pc.process_regex(pattern)
+        except re.error:
+            continue
+        for pid, cmd in _proc_snapshot():
+            if pid in keep or not rx.search(cmd):
+                continue
+            if any(x in cmd.lower() for x in PURGE_EXCLUDES):
+                continue
+            try:
+                if os.stat(f'/proc/{pid}').st_uid != my_uid:
+                    continue
+                rss = 0
+                for ln in open(f'/proc/{pid}/status'):
+                    if ln.startswith('VmRSS:'):
+                        rss = int(ln.split()[1])
+                        break
+            except (OSError, ValueError):
+                continue
+            if dry_run:
+                killed.append({'pid': pid, 'service': key, 'rss_kb': rss,
+                               'cmd': cmd[:120], 'dry': True})
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append({'pid': pid, 'service': key, 'rss_kb': rss,
+                               'cmd': cmd[:120]})
+            except OSError:
+                pass
+    containers = []
+    if not dry_run:
+        for key, service in SERVICES.items():
+            name = service.get('container_name')
+            if not name:
+                continue
+            try:
+                r = subprocess.run(['docker', 'stop', '-t', '25', name],
+                                   capture_output=True, text=True, timeout=40)
+                if r.returncode == 0:
+                    containers.append(name)
+            except Exception:
+                pass
+        # Escalate survivors (re-check the pattern so a recycled pid can't be hit).
+        for k in killed:
+            try:
+                if not os.path.exists(f'/proc/{k["pid"]}'):
+                    continue
+                cmd = open(f'/proc/{k["pid"]}/cmdline', 'rb').read().replace(b'\x00', b' ').decode('utf-8', 'replace')
+                rx = pc.process_regex(SERVICES[k['service']]['process_pattern'])
+                if rx.search(cmd) and not any(x in cmd.lower() for x in PURGE_EXCLUDES):
+                    os.kill(int(k['pid']), signal.SIGKILL)
+            except (OSError, KeyError, re.error):
+                pass
+        time.sleep(1)
+    after = _shmem_kb() if not dry_run else before
+    return {'killed': killed, 'containers': containers,
+            'freed_gb': round(max(0, before - after) / 1048576.0, 1) if not dry_run else 0.0}
 
 @app.route('/api/hermes/switch', methods=['POST'])
 def switch_hermes_port():
@@ -4523,14 +4684,14 @@ import tempfile
 import io
 
 BOOT_TIME = time.time()
-BACKUP_DIR = Path(__file__).resolve().parent / 'config' / 'backups'
+BACKUP_DIR = CONFIG_DIR / 'backups'
 BACKUP_KEEP_AUTO = 14           # rolling auto snapshots kept on disk
 BACKUP_MAX_AGE_S = 24 * 3600    # a snapshot fresher than this counts as "recent"
 
 def _backup_targets():
     """Every file a stack snapshot covers, as absolute paths."""
     root = Path(__file__).resolve().parent
-    files = [p for p in sorted((root / 'config').glob('*.json'))
+    files = [p for p in sorted(CONFIG_DIR.glob('*.json'))
              if p.name != 'shim_test_config.json']
     gen = root / 'scripts' / 'generated'
     if gen.is_dir():
@@ -4539,6 +4700,15 @@ def _backup_targets():
     if ver.exists():
         files.append(ver)
     return files
+
+def _backup_arc(p, root):
+    """Archive path for one snapshot member. The config tree can live outside
+    the repo (LLM_MANAGER_CONFIG_DIR); those members are stored under the
+    stable 'config/' prefix so restore can always map them back."""
+    try:
+        return str(p.relative_to(root))
+    except ValueError:
+        return 'config/' + str(p.relative_to(CONFIG_DIR))
 
 def _backup_manifest(tag, names):
     host = os.uname().nodename if hasattr(os, 'uname') else ''
@@ -4557,14 +4727,14 @@ def make_stack_backup(tag='manual'):
     while out.exists():  # two snapshots in one clock second must not clobber
         out = BACKUP_DIR / f'stack-{ts}-{tag}-{n}.tar.gz'
         n += 1
-    names = [str(p.relative_to(root)) for p in _backup_targets()]
+    names = [_backup_arc(p, root) for p in _backup_targets()]
     with tarfile.open(out, 'w:gz') as tf:
         for p in _backup_targets():
             # Read bytes into memory first: the totals/power pollers rewrite
             # these files every few seconds, and a file that changes size
             # mid-add aborts the whole tar. Bytes also guarantee a consistent
             # snapshot of each file.
-            arc = str(p.relative_to(root))
+            arc = _backup_arc(p, root)
             data = p.read_bytes()
             info = tarfile.TarInfo(arc)
             info.size = len(data)
@@ -4687,7 +4857,22 @@ def restore_stack_backup():
             # net on top of _check_backup_members. The manifest is metadata,
             # not stack state — extract the rest, keep the repo root clean.
             members = [m for m in tf.getmembers() if m.name != 'manifest.json']
-            tf.extractall(str(root), members=members, filter='data')
+            # Config members go under CONFIG_DIR, which may live OUTSIDE the
+            # repo (LLM_MANAGER_CONFIG_DIR shared tree) — extractall relative
+            # to the repo root would miss it, and mapping it with '../' paths
+            # trips filter='data'. Write those members directly instead.
+            other = [m for m in members if not m.name.startswith('config/')]
+            tf.extractall(str(root), members=other, filter='data')
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            for m in members:
+                if not m.isfile() or not m.name.startswith('config/'):
+                    continue
+                dest = (CONFIG_DIR / m.name[len('config/'):])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is not None:
+                    with src, open(dest, 'wb') as out:
+                        out.write(src.read())
         def _restart_after_restore():
             time.sleep(1.0)
             subprocess.Popen(['systemctl', '--user', 'restart', 'vllm-manager-backend'],
@@ -4723,8 +4908,9 @@ def restore_stack_backup():
 
 WATCHDOG = {}                       # key -> supervisor state (see _watchdog_tick)
 WATCHDOG_LOCK = threading.Lock()
-ALERTS_FILE = Path(__file__).resolve().parent / 'config' / 'alerts.json'
+ALERTS_FILE = CONFIG_DIR / 'alerts.json'
 ALERT_HISTORY = deque(maxlen=30)    # last alerts raised (shown in the UI)
+ALERT_MAX_AGE_S = 7 * 86400         # alerts older than this age out of history
 ALERT_COOLDOWN = {}                 # tag -> last ts, stops alert spam
 RESTART_WINDOW_S = 1800             # restart counting window (30 min)
 RESTART_MAX = 5                     # auto-restarts per window, then give up
@@ -4965,6 +5151,11 @@ def _watchdog_view(key):
 @app.route('/api/alerts')
 def get_alerts():
     with WATCHDOG_LOCK:
+        # Age out stale alerts: appendleft keeps newest first, so the oldest
+        # sit at the right end — drop them until the tail is recent enough.
+        cutoff = time.time() - ALERT_MAX_AGE_S
+        while ALERT_HISTORY and ALERT_HISTORY[-1].get('ts', 0) < cutoff:
+            ALERT_HISTORY.pop()
         hist = list(ALERT_HISTORY)
     return jsonify({'success': True, 'config': _alerts_cfg(), 'history': hist})
 
@@ -4994,7 +5185,14 @@ def set_alerts():
     if data.get('test'):
         test_sent = _send_alert('test', 'Test alert',
                                 'the alert path works — this is LLM-Manager.')
-    return jsonify({'success': True, 'config': cfg, 'test_sent': test_sent})
+    cleared = False
+    if data.get('clear_history'):
+        with WATCHDOG_LOCK:
+            ALERT_HISTORY.clear()
+            ALERT_COOLDOWN.clear()
+        cleared = True
+    return jsonify({'success': True, 'config': cfg, 'test_sent': test_sent,
+                    'cleared': cleared})
 
 
 # ---------------------------------------------------------------------------
@@ -5006,7 +5204,7 @@ def set_alerts():
 # never sees the key and provider CORS never applies. The global _security_gate
 # already covers these routes (loopback-or-token, Origin/CSRF walls).
 # ---------------------------------------------------------------------------
-CLOUD_FILE = Path(__file__).resolve().parent / 'config' / 'cloud.json'
+CLOUD_FILE = CONFIG_DIR / 'cloud.json'
 CLOUD_MAX_ENDPOINTS = 12
 _CLOUD_PROBE_CACHE = {}    # eid -> (monotonic_ts, probe dict)
 _CLOUD_PROBE_RUNNING = set()  # eids with a probe thread still in flight
@@ -5242,24 +5440,26 @@ def _point_hermes_profile_at_gateway(service_key, service):
     profile = f'gw_{service_key}'[:60]
     pdir = Path.home() / '.hermes' / 'profiles' / profile
     env = _hermes_env()
-    if not (pdir / 'config.yaml').exists():
+    created = not (pdir / 'config.yaml').exists()
+    if created:
         r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
                            capture_output=True, text=True, timeout=60, env=env)
         if r.returncode != 0:
             raise RuntimeError(f'hermes profile create failed: {(r.stdout + r.stderr).strip()[:300]}')
     spec = installer.MEDIA_BACKENDS['litellm']
     key = _litellm_master_key(Path(os.path.expanduser(spec['dir'])))
+    _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', key)
     settings = [
         ('model.default', f'svc-{service_key}'),
         ('model.provider', 'custom'),
         ('model.base_url', f"http://127.0.0.1:{spec['port']}/v1"),
-        ('model.api_key', '${HERMES_MODEL_API_KEY}'),
+        # Literal, not ${HERMES_MODEL_API_KEY}: see
+        # _ensure_strata_hermes_profile — a ref can resolve to a cached secret
+        # that is older than the .env, and the gateway answers HTTP 401.
+        ('model.api_key', key),
         ('model.context_length', '0'),
     ]
-    for k, v in settings:
-        subprocess.run(['hermes', '-p', profile, 'config', 'set', k, v],
-                       capture_output=True, text=True, timeout=30, env=env)
-    _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', key)
+    _apply_profile_settings(profile, pdir, settings, env, force=created)
     return profile
 
 
@@ -5428,26 +5628,25 @@ def _ensure_cloud_hermes_profile(eid, ep, model_id):
         profile = f'cloud-{slug}-{eid[:6]}' if f'cloud-{slug}' in taken else f'cloud-{slug}'
     pdir = Path.home() / '.hermes' / 'profiles' / profile
     env = _hermes_env()
-    if not (pdir / 'config.yaml').exists():
+    created = not (pdir / 'config.yaml').exists()
+    if created:
         r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
                            capture_output=True, text=True, timeout=60, env=env)
         if r.returncode != 0:
             raise RuntimeError(f'hermes profile create failed: {(r.stdout + r.stderr).strip()[:300]}')
     ak = ep.get('api_key') or ''
+    if ak:
+        _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', ak)
     settings = [
         ('model.default', model_id),
         ('model.provider', 'custom'),
         ('model.base_url', ep.get('base_url') or ''),
-        ('model.api_key', '${HERMES_MODEL_API_KEY}' if ak else ''),
+        # Literal: see _ensure_strata_hermes_profile on ${...} refs and stale
+        # cached secrets.
+        ('model.api_key', ak),
         ('model.context_length', '0'),
     ]
-    for key, val in settings:
-        if not val:
-            continue
-        subprocess.run(['hermes', '-p', profile, 'config', 'set', key, val],
-                       capture_output=True, text=True, timeout=30, env=env)
-    if ak:
-        _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', ak)
+    _apply_profile_settings(profile, pdir, settings, env, force=created)
     if eps.get(eid) is not None and (eps[eid].get('hermes_profile') or '') != profile:
         eps[eid]['hermes_profile'] = profile
         _cloud_save(eps)
@@ -5999,6 +6198,16 @@ def theme_hermes_set():
     return jsonify({'success': all(r['ok'] for r in results), 'results': results})
 
 
+@app.route('/api/updater/mode')
+def updater_mode():
+    """Self-update availability. The AppImage payload is a read-only squashfs
+    (no git checkout), so the updater only makes sense on the installer/repo
+    install. The frontend hides the Update Manager button when this says no."""
+    appimage = bool(os.environ.get('APPIMAGE')) or '/.mount_' in str(Path(REPO_DIR).resolve())
+    git_checkout = (Path(REPO_DIR) / '.git').exists()
+    return jsonify({'success': True, 'self_update': git_checkout and not appimage,
+                    'appimage': appimage, 'git_checkout': git_checkout})
+
 @app.route('/api/updater/check')
 def updater_check():
     """Compare the local checkout against origin/main on GitHub.
@@ -6096,7 +6305,7 @@ def updater_apply():
 # so it rides in every stack backup); its own entries are re-restored by the
 # rollback's settings-restore step, then trimmed to points strictly older than
 # the target so repeated rollbacks step back update by update.
-UPDATE_HISTORY_FILE = Path(__file__).resolve().parent / 'config' / 'update_history.json'
+UPDATE_HISTORY_FILE = CONFIG_DIR / 'update_history.json'
 
 def _load_update_history():
     try:
@@ -7338,7 +7547,8 @@ def _ensure_hermes_profile(service_key, service):
         return profile  # the default profile (the user's main profile) — already configured
     pdir = Path.home() / '.hermes' / 'profiles' / profile
     env = _hermes_env()
-    if not (pdir / 'config.yaml').exists():
+    created = not (pdir / 'config.yaml').exists()
+    if created:
         r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
                            capture_output=True, text=True, timeout=60, env=env)
         if r.returncode != 0:
@@ -7359,20 +7569,18 @@ def _ensure_hermes_profile(service_key, service):
         ctx_val = str(ctx) if ctx else '0'
     else:
         ctx_val = '0'
+    if api_key:
+        _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', api_key)
     settings = [
         ('model.default', model_id),
         ('model.provider', 'custom'),
         ('model.base_url', f'http://127.0.0.1:{port}/v1' if port else ''),
-        ('model.api_key', '${HERMES_MODEL_API_KEY}' if api_key else ''),
+        # Literal: see _ensure_strata_hermes_profile on ${...} refs and stale
+        # cached secrets.
+        ('model.api_key', api_key),
         ('model.context_length', ctx_val),
     ]
-    for key, val in settings:
-        if not val:
-            continue
-        subprocess.run(['hermes', '-p', profile, 'config', 'set', key, val],
-                       capture_output=True, text=True, timeout=30, env=env)
-    if api_key:
-        _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', api_key)
+    _apply_profile_settings(profile, pdir, settings, env, force=created)
     return profile
 
 
@@ -7401,23 +7609,41 @@ def _strata_model_id(service_key, service):
 def _ensure_strata_hermes_profile(service_key, service):
     """Create + configure a Hermes profile for a Strata service on first use, so the
     chat button can open a Hermes chat bound to this service's model. Idempotent:
-    existing profiles are left untouched."""
+    an existing profile is left in place but its model/port settings are re-synced
+    to the service on every open — like _ensure_hermes_profile does."""
     profile = _hermes_profile_for_service(service_key, service)
     if not profile:
         return profile
     pdir = Path.home() / '.hermes' / 'profiles' / profile
-    if (pdir / 'config.yaml').exists():
-        return profile
     env = _hermes_env()
-    r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
-                       capture_output=True, text=True, timeout=60, env=env)
-    if r.returncode != 0:
-        raise RuntimeError(f'hermes profile create failed: {(r.stdout + r.stderr).strip()[:300]}')
+    created = not (pdir / 'config.yaml').exists()
+    if created:
+        r = subprocess.run(['hermes', 'profile', 'create', profile, '--no-alias'],
+                           capture_output=True, text=True, timeout=60, env=env)
+        if r.returncode != 0:
+            raise RuntimeError(f'hermes profile create failed: {(r.stdout + r.stderr).strip()[:300]}')
+    # No early return for existing profiles: ports drift (a card is re-ported,
+    # or the profile predates the shared config tree), and a profile created
+    # under one Manager used to freeze its port forever: after the other took
+    # over, Hermes chatted to a dead listener, retried into silence, and the
+    # chat never answered. The settings block below re-binds base_url/model
+    # on every open instead.
     # Health-gated like every other chat client: only hand Hermes the shim
     # listener when the shim is genuinely serving this card (see
     # _service_api_port); otherwise use the engine port itself.
     port = _service_api_port(service_key, service)
     api_key = service.get('api_key', '')
+    # The key goes into the profile's .env as well as the config, for anything
+    # else that reads the profile (strata monitor, a hand-written ref).
+    if api_key:
+        _write_profile_env(pdir, 'HERMES_MODEL_API_KEY', api_key)
+    # model.api_key is written LITERAL, not as '${HERMES_MODEL_API_KEY}'. Hermes
+    # resolves such refs through the profile's cached secret scope, and that
+    # snapshot can be older than the file: this machine kept answering with a key
+    # from a request dump dated Dec 4 while the .env held the current one, so
+    # every chat to the card died with HTTP 401 "missing or wrong API key".
+    # The card is the source of truth (its start script bakes that exact key into
+    # the container), so hand Hermes the same bytes.
     # NOTE: model.context_length is pinned to 0 (not omitted) — 0 = "use whatever
     # the model reports" (auto-detect from the live /v1/models). A static value
     # would override the detection and go stale whenever the service's context
@@ -7427,27 +7653,85 @@ def _ensure_strata_hermes_profile(service_key, service):
         ('model.default', _strata_model_id(service_key, service)),
         ('model.provider', 'custom'),
         ('model.base_url', f'http://127.0.0.1:{port}/v1' if port else ''),
-        ('model.api_key', '${HERMES_MODEL_API_KEY}'),
+        ('model.api_key', api_key),
         ('model.context_length', '0'),
     ]
-    for key, val in settings:
-        if not val:
-            continue
+    _apply_profile_settings(profile, pdir, settings, env, force=created)
+    return profile
+
+
+def _verify_hermes_key_ref(profile, pdir, api_key, env):
+    """Make sure the profile actually sends THIS card's key.
+
+    A ${VAR} ref that resolves to a cached snapshot, or a secret store that kept
+    an older key, both look like a wrong key on the model server (HTTP 401, and
+    silence in the chat) rather than a setup fault. Ask Hermes what it resolves
+    to; if it is not this card's key, put the literal key back.
+    """
+    try:
+        r = subprocess.run(['hermes', '-p', profile, 'config', 'get', '--raw', 'model.api_key'],
+                           capture_output=True, text=True, timeout=30, env=env)
+        got = (r.stdout or '').strip()
+    except Exception:
+        return
+    if got == api_key:
+        return
+    subprocess.run(['hermes', '-p', profile, 'config', 'set', 'model.api_key', api_key],
+                   capture_output=True, text=True, timeout=30, env=env)
+
+
+def _apply_profile_settings(profile, pdir, settings, env, force=False):
+    """Idempotent 'hermes config set' with a ZERO-CLI steady state.
+
+    Every chat-row click used to fire one cold 'hermes config set' per setting
+    (5) plus a key verify (1) plus the webapp ticket (1) — seven Python cold
+    starts of ~1.35 s each: opening a chat took 10-25 s (measured 2026-12-10).
+    Now the profile's config.yaml is parsed in-process (µs) and we shell out
+    ONLY for values that actually differ.
+
+    api_key is special: 'hermes config set model.api_key <literal>' does NOT
+    write config.yaml (the file keeps its ${HERMES_MODEL_API_KEY} ref) — the
+    literal lands in Hermes's secret scope and 'config get --raw' resolves
+    THAT. So file comparison can never prove the key is current; instead we
+    keep a tiny state file (pdir/'.llm-manager-key') with the hash of the key
+    we last SET via CLI. 'force=True' (profile just created, or the hash
+    differs) writes the literal and then runs _verify_hermes_key_ref — the
+    Dec-4 stale-cached-secret guard still runs exactly when it matters.
+    """
+    import yaml
+    wanted = {k: str(v) for k, v in settings if v}
+    api_val = wanted.pop('model.api_key', None)
+    try:
+        cfg = yaml.safe_load((pdir / 'config.yaml').read_text(encoding='utf-8')) or {}
+    except Exception:
+        cfg = {}
+    changed = []
+    for key, val in wanted.items():
+        node = cfg
+        for part in key.split('.'):
+            node = node.get(part) if isinstance(node, dict) else None
+        cur = node if isinstance(node, (str, int, float, bool)) else None
+        if cur is None or str(cur) != val:
+            changed.append((key, val))
+    for key, val in changed:
         subprocess.run(['hermes', '-p', profile, 'config', 'set', key, val],
                        capture_output=True, text=True, timeout=30, env=env)
-    if api_key:
-        env_file = pdir / '.env'
-        line = f'HERMES_MODEL_API_KEY={api_key}'
+    if api_val is None:
+        return
+    key_hash = hashlib.sha256(api_val.encode('utf-8')).hexdigest()
+    marker = pdir / '.llm-manager-key'
+    try:
+        current = (marker.read_text(encoding='utf-8').strip() == key_hash) and not force
+    except Exception:
+        current = False
+    if not current:
+        subprocess.run(['hermes', '-p', profile, 'config', 'set', 'model.api_key', api_val],
+                       capture_output=True, text=True, timeout=30, env=env)
+        _verify_hermes_key_ref(profile, pdir, api_val, env)
         try:
-            text = env_file.read_text() if env_file.exists() else ''
-            if 'HERMES_MODEL_API_KEY' in text:
-                text = re.sub(r'^HERMES_MODEL_API_KEY=.*$', line, text, flags=re.M)
-            else:
-                text = (text + ('\n' if text and not text.endswith('\n') else '')) + line + '\n'
-            env_file.write_text(text)
-        except Exception as e:
-            raise RuntimeError(f'could not write profile .env: {e}')
-    return profile
+            marker.write_text(key_hash + '\n', encoding='utf-8')
+        except Exception:
+            pass
 
 
 def _svc_cache_avg(service_key):
@@ -7541,7 +7825,7 @@ def _ensure_shim():
             pass
         alive = _shim_stats()
         if targets:
-            cfg_path = REPO_DIR / 'config' / 'shim_config.json'
+            cfg_path = CONFIG_DIR / 'shim_config.json'
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             cfg_path.write_text(json.dumps(targets))
             want = {t['key'] for t in targets}
@@ -7865,7 +8149,7 @@ def get_service_metrics(service_key):
 # (detected via uptime_seconds < elapsed time since session start).
 # ---------------------------------------------------------------------------
 import threading
-POWER_STATE_FILE = Path(__file__).parent / 'config' / 'power_usage.json'
+POWER_STATE_FILE = CONFIG_DIR / 'power_usage.json'
 POWER_LOCK = threading.Lock()
 
 # Running manager services per card, for splitting shared-card power.
@@ -8206,7 +8490,7 @@ def get_service_power_endpoint(service_key):
 # baselines WITHOUT counting: its counters cover a window we did not
 # observe, and under-counting is cheaper than double-counting.
 # ---------------------------------------------------------------------------
-TOTALS_STATE_FILE = Path(__file__).parent / 'config' / 'totals.json'
+TOTALS_STATE_FILE = CONFIG_DIR / 'totals.json'
 TOTALS_LOCK = threading.Lock()
 _LOGS_DIR = Path.home() / 'logs'
 
@@ -8316,16 +8600,32 @@ def _totals_flush_now(reason):
 def _child_care_enabled():
     """True when this backend should unload its model services on death.
 
-    The AppImage sets LLM_MANAGER_CHILD_CARE=1 in its units and do_start: an
-    AppImage IS the whole system for its user, so when it stops, every model
-    and container it started should stop with it. The classic install leaves
-    the var unset and keeps the long-standing behavior (models survive a
-    backend restart / upgrade)."""
-    return os.environ.get("LLM_MANAGER_CHILD_CARE", "").strip().lower() in ("1", "true", "yes", "on")
+    Default is OFF everywhere (0.5.442): models cost minutes to load, run
+    detached, and users were surprised when closing the window evicted
+    them. The durable policy is the dashboard-settings key
+    'child_care_on_stop' (checkbox next to Unload-all); the env var
+    LLM_MANAGER_CHILD_CARE (1/0) overrides it for scripts and old unit
+    files. Models are always evictable explicitly: dashboard Unload-all,
+    'AppImage stop --all', or POST /api/stop_all.
+    """
+    env = os.environ.get("LLM_MANAGER_CHILD_CARE", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    try:
+        return bool(_load_settings().get("child_care_on_stop", False))
+    except Exception:
+        return False
 
 
 def _child_care_shutdown():
-    """Kill the models/containers/venvs this manager started (best effort)."""
+    """Kill the models/containers/venvs this manager started (best effort).
+
+    Registered unconditionally — the policy can flip at runtime via the
+    settings checkbox, so re-check it at call time."""
+    if not _child_care_enabled():
+        return
     try:
         results = _stop_all_local(shutdown=True)
         touched = [k for k, v in results.items() if v.get("message") != "not running"]
@@ -8336,10 +8636,7 @@ def _child_care_shutdown():
         print(f"child-care: stop-all failed on shutdown: {e}", flush=True)
 
 
-if _child_care_enabled():
-    # Also unload on a clean interpreter exit (no signal). The signal handler
-    # below uses os._exit, so the two paths never double-run.
-    atexit.register(_child_care_shutdown)
+atexit.register(_child_care_shutdown)  # gate lives inside the handler (toggle is live)
 
 
 def _totals_signal_handler(signum, frame):
@@ -8708,7 +9005,7 @@ def delete_totals_archive(index):
 # and offline fallback.
 # Keys: welcome_shown (bool), cost_per_kwh (float).
 # ---------------------------------------------------------------------------
-SETTINGS_FILE = Path(__file__).parent / 'config' / 'dashboard-settings.json'
+SETTINGS_FILE = CONFIG_DIR / 'dashboard-settings.json'
 SETTINGS_LOCK = threading.Lock()
 
 def _load_settings():
@@ -8737,8 +9034,8 @@ def get_settings():
 @app.route('/api/settings', methods=['POST'])
 def update_settings():
     """Merge known dashboard settings (welcome_shown: bool, cost_per_kwh:
-    float, currency: str, model_map_expanded: [str]). Unknown keys are
-    ignored so future keys never 400 old builds."""
+    float, currency: str, model_map_expanded: [str], child_care_on_stop:
+    bool). Unknown keys are ignored so future keys never 400 old builds."""
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'error': 'invalid JSON body'}), 400
@@ -8746,6 +9043,8 @@ def update_settings():
         settings = _load_settings()
         if 'welcome_shown' in data:
             settings['welcome_shown'] = bool(data['welcome_shown'])
+        if 'child_care_on_stop' in data:
+            settings['child_care_on_stop'] = bool(data['child_care_on_stop'])
         if 'cost_per_kwh' in data:
             try:
                 settings['cost_per_kwh'] = float(data['cost_per_kwh'])
@@ -9435,7 +9734,7 @@ def get_models():
 # Models the user explicitly untracked from the Model Map ("trashcan").
 # The file is NOT deleted — it's just hidden from the map and the rogue
 # scan until unignored.
-MODEL_IGNORE_FILE = Path(__file__).parent / 'config' / 'model-ignore.json'
+MODEL_IGNORE_FILE = CONFIG_DIR / 'model-ignore.json'
 
 
 def _model_ignore_load():
@@ -9620,7 +9919,7 @@ def _du_gb(p, timeout=30):
     return 0.0
 
 
-MAP_SYSTEM_RESULTS_FILE = Path(__file__).parent / 'config' / 'model-map-system.json'
+MAP_SYSTEM_RESULTS_FILE = CONFIG_DIR / 'model-map-system.json'
 
 
 def _map_system_load_persisted():
@@ -10203,7 +10502,7 @@ MODEL_SCAN_STATE = {
     'finished_at': None,
     'last_error': None,
 }
-MODEL_SCAN_RESULTS_FILE = Path(__file__).parent / 'config' / 'model-scan.json'
+MODEL_SCAN_RESULTS_FILE = CONFIG_DIR / 'model-scan.json'
 MODEL_SCAN_ROOTS = [str(Path.home()), '/data', '/mnt', '/media']
 # Junk trees that can never hold user models — pruned in place for speed.
 MODEL_SCAN_SKIP_DIRS = {
@@ -11691,6 +11990,7 @@ def _installer_detect_snapshot(venv, comfy_dir, tools_venv, vcc_profile, ov_prof
         'intel': installer.detect_intel_venv(intel_venv),
         'openviking': {**installer.detect_openviking(ov_profile),
                         'profiles': installer.detect_openviking_profiles()},
+        'searxng': installer.detect_searxng(),
         'vcc': {**installer.detect_vcc(vcc_profile), 'profiles': installer.detect_vcc_profiles(),
                  'service_profiles': _service_profile_map()},
     }
@@ -11970,7 +12270,7 @@ def benchmarks_scores():
     import time as _time
     import re as _re
     out = {'success': True, 'models': [], 'reference': None}
-    ref = Path(__file__).parent / 'config' / 'bench_reference.json'
+    ref = CONFIG_DIR / 'bench_reference.json'
     if ref.is_file():
         try:
             out['reference'] = json.loads(ref.read_text())
@@ -12148,7 +12448,7 @@ def benchmarks_livebench():
     per successful task (total suite cost / tasks the run actually passed at
     its listed API price). Rows matching a model served on THIS box get
     local:true so the card can highlight them."""
-    f = Path(__file__).parent / 'config' / 'livebench2.json'
+    f = CONFIG_DIR / 'livebench2.json'
     data = None
     if f.is_file():
         try:
@@ -12309,6 +12609,62 @@ def install_openviking():
     if err:
         return jsonify({'success': False, 'message': err}), 400
     return jsonify({'success': True, 'job': job_id, 'log_file': installer.JOBS[job_id]['log_file']})
+
+@app.route('/api/installer/searxng', methods=['POST'])
+def installer_searxng():
+    """Install/update the Manager-managed SearXNG search container (Docker,
+    :8899, JSON API). Re-running = pull the latest image and recreate."""
+    job_id, err = installer.start_job('searxng', {})
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, 'job': job_id, 'log_file': installer.JOBS[job_id]['log_file']})
+
+@app.route('/api/installer/searxng/toggle', methods=['POST'])
+def installer_searxng_toggle():
+    """Start/stop the SearXNG container (card power toggle). The container is
+    Docker-managed with restart=unless-stopped, so it survives the dashboard/
+    AppImage closing on purpose — this toggle is the only thing that stops it.
+    Body: {action: 'start'|'stop'}."""
+    body = request.get_json(silent=True) or {}
+    ok, err = installer.searxng_toggle((body.get('action') or '').strip())
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, **installer.detect_searxng()})
+
+@app.route('/api/installer/searxng/engines', methods=['GET'])
+def installer_searxng_engines():
+    """SearXNG engine catalog for the card panel: image defaults (cached on the
+    host after the first read while the container runs) merged with the
+    settings.yml overrides. Each entry: name, disabled, categories."""
+    payload, err = installer.searxng_engines()
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, **payload})
+
+@app.route('/api/installer/searxng/engines', methods=['POST'])
+def installer_searxng_engines_apply():
+    """Enable/disable engines. Body: {updates: [{name, disabled}, ...]}.
+    Writes settings.yml and restarts the container only if it was already
+    running — a stopped SearXNG stays stopped, the change applies on its next
+    start."""
+    body = request.get_json(silent=True) or {}
+    payload, err = installer.searxng_set_engines(body.get('updates'))
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, **payload})
+
+@app.route('/api/installer/openviking/toggle', methods=['POST'])
+def installer_openviking_toggle():
+    """Start/stop the OpenViking systemd-user services (server + embeddings).
+    The services boot with the session and survive the dashboard/AppImage
+    closing; this toggle is the on/off switch for people who want memory OFF
+    while they aren't doing AI work. Hermes degrades gracefully (no recall/
+    capture) while stopped. Body: {action: 'start'|'stop'}."""
+    body = request.get_json(silent=True) or {}
+    ok, err = installer.openviking_toggle((body.get('action') or '').strip())
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    return jsonify({'success': True, **installer.detect_openviking()})
 
 @app.route('/api/installer/qwen', methods=['POST'])
 def install_qwen_tools():

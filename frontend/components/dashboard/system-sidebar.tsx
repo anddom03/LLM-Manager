@@ -5,14 +5,15 @@ import { toast } from 'sonner';
 import type { SystemInfo, GPUInfo } from '@/lib/types';
 import { getApiUrl } from '@/lib/api-config';
 import { openWebUI, isInApp } from '@/lib/open-webui';
+import { engineLabel } from '@/lib/engine-label';
+import { LanguageToggle } from './language-toggle';
 import { SystemStats } from './system-stats';
 import { GPUSidebar } from './gpu-sidebar';
 import { Separator } from '@/components/ui/separator';
-import { Activity, Server, ExternalLink, RefreshCw, MessageSquare, Lightbulb, FileText, ArrowUp, ChevronLeft } from 'lucide-react';
+import { Activity, Server, ExternalLink, MessageSquare, Lightbulb, ArrowUp, ChevronLeft } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useLang } from '@/lib/i18n';
 import { GettingStartedContent } from './getting-started-card';
-import { LogsViewer } from './logs-viewer';
 import { pollMs } from '@/hooks/use-dashboard-data';
 
 interface SystemSidebarProps {
@@ -30,25 +31,13 @@ interface SystemSidebarProps {
   onPollSecondsChange?: (n: number) => void;
 }
 
-// Loader key → display name for the Model chats list (top line of each card).
-const LOADER_LABELS: Record<string, string> = {
-  vllm: 'vLLM',
-  paiton: 'Paiton',
-  radiance: 'Radiance',
-  strata: 'Strata',
-  lmstudio: 'LM Studio',
-  llama_cpp: 'llama.cpp',
-  ollama: 'Ollama',
-};
+// Loader key → display name lives in lib/engine-label.ts: the sidebar rows,
+// the service picker and the AppImage tab titles all spell engines the same.
 
 export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo, loading, gpus, gpusLoading, services, pollSeconds, onPollSecondsChange }: SystemSidebarProps) {
   const { t } = useLang();
   // Getting started: full-area pop-out (Dialog), not locked to the sidebar.
   const [gsOpen, setGsOpen] = useState(false);
-  // The manager's own log (systemd user journal via /api/manager/logs), opened
-  // from the button under 'Getting Started'. Reuses the service LogsViewer.
-  const [mgrLogsOpen, setMgrLogsOpen] = useState(false);
-  const [mgrLogUnit, setMgrLogUnit] = useState<'backend' | 'frontend'>('backend');
 
   // Chat-list order is the user's. The source of truth is the BACKEND
   // (config/chat_order.json) so it survives reboots/ephemeral browser profiles
@@ -187,7 +176,10 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
       const res = await fetch(getApiUrl(url));
       const data = await res.json();
       if (data.success && data.url) {
-        if (inApp) openWebUI(data.url, 'Chat');
+        // Tab title = the engine name, same label the row shows (Strata,
+        // LM Studio, llama.cpp...) — never the generic 'Chat'.
+        const tabTitle = engineLabel(services?.[key]) || 'Chat';
+        if (inApp) openWebUI(data.url, tabTitle, 'webui');
         else if (win) win.location.href = data.url;
         else window.open(data.url, '_blank');
       } else {
@@ -197,8 +189,6 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
       fail(e?.message || String(e));
     }
   };
-
-  const [restarting, setRestarting] = useState(false);
 
   // Manager version for the footer (from the repo's VERSION file — the
   // updater bumps it on each applied update: 0.5.0 -> 0.5.1 -> ...).
@@ -243,61 +233,24 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
     if (systemInfo) setLastUpdated(new Date());
   }, [systemInfo]);
 
-  // Restart the manager backend (vllm-manager-backend) to reload config (services.json).
-  // The backend loads services.json only at import, so an on-disk edit is invisible until
-  // a restart. The POST may not return a response (the backend is killed by its own
-  // restart), so we poll for the backend to come back up; SWR auto-recovers after that.
-  const restartManager = async () => {
-    if (restarting) return;
-    if (!window.confirm(t('sidebar.restartConfirm'))) {
-      return;
-    }
-    setRestarting(true);
-    try {
-      await fetch(getApiUrl('/api/manager/restart'), { method: 'POST' });
-    } catch (e) {
-      // expected — the backend is restarting, so the POST may not return a response
-    }
-    const start = Date.now();
-    const timeout = 30000;
-    while (Date.now() - start < timeout) {
-      await new Promise(r => setTimeout(r, 1000));
-      try {
-        const res = await fetch(getApiUrl('/api/system'));
-        if (res.ok) break;
-      } catch (e) {
-        // backend still down
-      }
-    }
-    setRestarting(false);
-  };
-
   return (
     <>
     {/* Stay mounted while collapsed (just slid off-screen) so the chat list's
         scroll position is untouched when the sidebar comes back. */}
     <aside className={`w-72 fixed left-0 top-0 bottom-0 bg-sidebar border-r border-sidebar-border px-6 pt-4 pb-6 flex flex-col z-30 transition-transform duration-300 ${collapsed ? '-translate-x-[288px]' : 'translate-x-0'}`}>
       <div className="mb-4">
+        {/* Logo + title and the Getting Started / Language button column are
+            side by side, both vertically centered against each other
+            (user, 2026-12-10). */}
         <div className="flex items-center gap-3">
-          {/* Icon column rides with the manager's own log button underneath it
-              (user-directed spot: under the icon, beside the title). */}
-          <div className="flex flex-col items-start gap-1.5">
-            <div className="relative flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
-              <Server className="h-6 w-6 text-primary" />
-              <span className="absolute right-0 top-0 flex h-3 w-3">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-secondary opacity-75" />
-                <span className="relative inline-flex rounded-full h-3 w-3 bg-secondary" />
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setMgrLogsOpen(true)}
-              title={t('gs.logsHint')}
-              className="flex h-6 items-center gap-1.5 rounded-md border border-border/60 bg-card/50 px-2 text-[10px] font-semibold text-muted-foreground transition-colors hover:border-border hover:text-foreground"
-            >
-              <FileText className="h-3 w-3" />
-              {t('gs.logs')}
-            </button>
+          {/* The manager-log button that used to ride under this icon moved
+              into the header's Settings dialog (2026-12-10 declutter). */}
+          <div className="relative flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
+            <Server className="h-6 w-6 text-primary" />
+            <span className="absolute right-0 top-0 flex h-3 w-3">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-secondary opacity-75" />
+              <span className="relative inline-flex rounded-full h-3 w-3 bg-secondary" />
+            </span>
           </div>
           <div>
             <h1 className="font-display font-bold text-lg leading-tight tracking-tight">
@@ -305,14 +258,20 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
               <span className="block text-muted-foreground text-xs font-normal">{t('app.titleBottom')}</span>
             </h1>
           </div>
-          <button
-            type="button"
-            onClick={() => setGsOpen(true)}
-            className="ml-auto flex h-7 items-center gap-1.5 rounded-md border border-border/60 bg-card/50 px-2 text-[10px] font-semibold text-muted-foreground transition-colors hover:border-border hover:text-foreground"
-          >
-            <Lightbulb className="h-3 w-3" />
-            Getting Started
-          </button>
+          <div className="ml-auto flex flex-col items-end gap-1">
+            <button
+              type="button"
+              onClick={() => setGsOpen(true)}
+              className="flex h-7 items-center gap-1.5 rounded-md border border-border/60 bg-card/50 px-2 text-[10px] font-semibold text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+            >
+              <Lightbulb className="h-3 w-3" />
+              Getting Started
+            </button>
+            {/* Language pill — directly under Getting Started (user, 2026-12-10).
+                Default menu channel: opening it still closes the header popouts
+                and the Settings dialog, and vice versa. */}
+            <LanguageToggle />
+          </div>
         </div>
       </div>
       {/* Getting started — full-area pop-out over the whole dashboard */}
@@ -327,27 +286,6 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
           <GettingStartedContent />
         </DialogContent>
       </Dialog>
-
-      {/* Manager's own log — backend unit or web-ui unit, live-tailed */}
-      <LogsViewer
-        logUrl={`/api/manager/logs?unit=${mgrLogUnit}&lines=400`}
-        serviceName={t(mgrLogUnit === 'backend' ? 'gs.logsBackend' : 'gs.logsFrontend')}
-        isOpen={mgrLogsOpen}
-        onClose={() => setMgrLogsOpen(false)}
-        pollSeconds={5}
-        actions={
-          <>
-            <button type="button" onClick={() => setMgrLogUnit('backend')}
-                    className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-[10px] font-semibold transition-colors ${mgrLogUnit === 'backend' ? 'border-primary/40 bg-primary/10 text-foreground' : 'border-border/60 bg-card/50 text-muted-foreground hover:border-border hover:text-foreground'}`}>
-              {t('gs.logsBackend')}
-            </button>
-            <button type="button" onClick={() => setMgrLogUnit('frontend')}
-                    className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-[10px] font-semibold transition-colors ${mgrLogUnit === 'frontend' ? 'border-primary/40 bg-primary/10 text-foreground' : 'border-border/60 bg-card/50 text-muted-foreground hover:border-border hover:text-foreground'}`}>
-              {t('gs.logsFrontend')}
-            </button>
-          </>
-        }
-      />
 
       <Separator className="bg-sidebar-border mb-4" />
 
@@ -393,7 +331,7 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
                   <span className="shrink-0 w-[18px]" aria-hidden />
                 )}
                 <span className="flex-1 min-w-0">
-                  <span className="block truncate">{LOADER_LABELS[svc.loader || ''] || svc.loader || svc.name}</span>
+                  <span className="block truncate">{engineLabel(svc) || svc.name}</span>
                   {svc.model && (
                     <span className="block truncate text-[10px] text-muted-foreground font-mono">
                       {svc.model}
@@ -417,7 +355,7 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
                  row carries a Media tag. Running rows open the UI port. */
               <button
                 key={r.key}
-                onClick={() => { if (r.running && r.url) openWebUI(r.url, r.label || 'UI'); }}
+                onClick={() => { if (r.running && r.url) openWebUI(r.url, r.label || 'UI', 'media'); }}
                 className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors ${
                   r.running
                     ? (r.llm
@@ -478,17 +416,8 @@ export function SystemSidebar({ collapsed = false, onToggleCollapsed, systemInfo
         <SystemStats info={systemInfo} loading={loading} />
       </div>
 
-      {/* mt-auto: sit flush above the footer block (the footer itself no
-          longer absorbs the slack) so Restart hugs 'Refresh Speed'. */}
-      <button
-        onClick={restartManager}
-        disabled={restarting}
-        className="mt-auto w-full flex items-center justify-center gap-2 rounded-lg border border-sidebar-border bg-sidebar-accent/50 px-3 py-1 text-xs font-medium text-sidebar-foreground hover:bg-sidebar-accent transition-colors disabled:opacity-50"
-        title="Restart the manager backend to reload config (services.json)"
-      >
-        <RefreshCw className={`h-3.5 w-3.5 text-primary ${restarting ? 'animate-spin' : ''}`} />
-        {restarting ? t('sidebar.restarting') : t('sidebar.restartManager')}
-      </button>
+      {/* The Restart Manager button moved into the header's Settings dialog
+          (2026-12-10 declutter); the footer block sits at the bottom. */}
 
       <div className="pt-1.5 text-xs text-muted-foreground font-mono border-t border-sidebar-border">
         <p className="flex items-center gap-1.5">

@@ -2,6 +2,158 @@
 
 Notable changes to LLM-Manager. Newest first.
 
+# [0.5.457] - 2026-12-10
+
+- **Unload all now force-purges stragglers (no reboot needed)** — graceful stop scripts don't reclaim everything: llama.cpp/vLLM children can outlive their wrapper, and engine containers keep tens of GB of shared-memory weight caches until the container itself stops. After the normal stop, `/api/stop_all` sweeps strictly per service card — each service's own `process_pattern` (same regex the status card uses) and its own `container_name`, same-UID kills only, never our own process tree or Hermes. Untracked containers (searxng) and unrelated processes are never touched. The toast reports processes/containers killed and GB of RAM freed; hovering the button explains that some backends cache weights until force-unloaded (first reload is slower after).
+
+# [0.5.456] - 2026-12-10
+
+- **Fixed: the Update Manager row still appeared in the AppImage window when AppRun ATTACHED it to a running installer backend on :9000** — the 0.5.455 gating asked the backend, and the installer backend truthfully said self-update works while the user was looking at the AppImage. Now the shell decides first: the AppImage pywebview bridge exposes `app_kind() === 'appimage'` and the frontend hides the row in any pywebview window, regardless of which backend answers. Browser/installer behavior unchanged (backend probe).
+
+# [0.5.455] - 2026-12-10
+
+- **Changed: the sidebar brand (logo + "LLM Manager") is now vertically centered against the Getting Started / Language button column** — one header row: brand left, both pills stacked flush-right, the pair centered against each other (measured 0 px mid-line offset).
+- **Added: Settings → Appearance frontends now include Hermes Web UI, ComfyUI and the Media UIs.** Each gets a Tone dropdown (Follow Manager / Light / Dark) stored per frontend (`lm-fe-tone-<id>`), applied as a `?theme=` param when that UI opens — the same mechanism the Manager already used to carry its own dark/light.
+- **Fixed: the Update Manager button had gone missing from the Settings dialog** (its row drifted out during the 0.5.451 declutter while the component import stayed) — restored between Restart and Appearance. New `/api/updater/mode` endpoint reports install type; on the AppImage (read-only squashfs, no git checkout) the whole Update row hides itself, since self-update can't work there (user, 2026-12-10).
+
+# [0.5.454] - 2026-12-10
+
+- **Changed: the Language pill sits tighter under the Getting Started button** (user: "squeeze them closer together") — visual gap ~10 px → 4 px (the header row is taller than the button, so the pill row now pulls up with `-mt-0.5` instead of a plain `mt-*`). Right edges stay aligned. Frontend-only.
+
+# [0.5.453] - 2026-12-10
+
+- **Changed: appearance styling is now a cascading picker inside Settings → Appearance.** One **Frontend** dropdown (Manager | Hermes — every frontend here that supports themes/colors), and once one is picked, a second dropdown below lists ALL its options: Manager → the six colour templates (with accent dots) + a Light/Dark/System mode dropdown; Hermes → every skin on the machine (the trigger shows the active skin with per-skin profile counts, 'Mixed' when profiles disagree). Replaces the two style pills (and fixes a pre-existing bug: the Appearance row had been duplicated in the dialog). New **Force all** row: Light/Dark buttons apply one tone across every themeable frontend at once — Manager mode set directly; Hermes switches every profile to a matching skin (`daylight` for light, `default` for dark; the two explicitly-light skins are the classifier) only when some profile disagrees. Built on the shared CustomSelect listbox; Hermes skins fetch lazily now (only once its frontend is selected). New i18n keys `theme.frontend`/`theme.forceAll` in all 10 locales. Note: the Hermes skin POST fans out per profile (~15 s for 6 profiles) — the spinner covers it. AppImage still held per user.
+
+# [0.5.452] - 2026-12-10
+
+- **Changed: the Language pill moved from the top bar into the sidebar, directly under the Getting Started pill** (user, 2026-12-10). Menu-coordinator behavior unchanged — opening it still closes the header popouts and the Settings dialog, and vice versa. AppImage intentionally NOT rebuilt for this one (user asked to hold); it rides along on the next AppImage build.
+
+# [0.5.451] - 2026-12-10
+
+- **Fixed: chat launcher rows (left sidebar) took 10-25 s to open a tab.** Every click re-synced the chat profile's Hermes settings by cold-starting the `hermes` CLI once per setting (5× `config set`) plus a key verify plus the webapp ticket — seven ~1.35 s Python starts per click (measured with cProfile). The sync now parses the profile's `config.yaml` in-process and shells out ONLY for values that actually differ; `model.api_key` (which `config set` keeps in Hermes's secret scope, not the file) is tracked with a small hash marker in the profile dir, so the stale-secret guard (`_verify_hermes_key_ref`) still runs — but only right after an actual key write. Steady state: one subprocess (the ~1.9 s one-use webapp ticket) instead of seven; first click after a key change pays one extra pair. Applies to all four profile paths (loader services, Strata, LiteLLM-gateway, cloud endpoints).
+
+# [0.5.450] - 2026-12-10
+
+- **Changed: top bar again — Language back out, Dashboard|Chat toggle gone.** The language button sits directly in the header (Settings keeps the two style pickers; its Appearance row no longer mentions language). The segmented Dashboard|Chat toggle next to the "Model Services" title is removed: chats launch as tabs — sidebar MODEL CHATS rows open the Hermes Webapp (in-app tab in the AppImage, browser tab otherwise) — so the inline chat pane had no reason to share the header. The `page.setAppearance`/`page.setAppearanceHint` strings were reworded across all 10 locales.
+
+# [0.5.449] - 2026-12-10
+
+- **Changed: the header declutter — one **Settings** button.** The Model Services top bar now shows only Update All, Alerts, Settings and Unload all. The Settings dialog gathers the Manager's own controls: **Restart backend** (was the sidebar footer button), **Manager Update** (was a top-bar button), **Manager Log** (was the small button under the sidebar icon — that button and the sidebar Restart are gone), **Backup & Restore**, the two style pickers + language (**Appearance & Language**), and the **Unload on quit** checkbox. Nothing was re-implemented — the dialog embeds the original components; popouts opened from it coordinate on their own menu channel so they never fight the parent dialog. The AppImage window's floating **Manager service: on/off** pill was removed (the `AppRun service [status|on|off]` switch remains for terminals).
+
+# [0.5.448] - 2026-12-10
+
+- **Fixed: chats on a card going silent with `HTTP 401: missing or wrong API key`.** Two faults stacked on the same card. (1) Each card's Strata/Radiance API key lived **next to the code** (`scripts/generated/<loader>_<card>.key`), so even with one shared config tree the AppImage and the installed Manager each still held their OWN key for the same card: the card in `services.json` said one thing, the start script cat'd the other tree's file, and the container came up demanding a key nobody was sending. Keys now live in the shared tree at `<config>/keys/<loader>_<card>.key` (`service_key_file()` in `loaders/base.py`), adopting the old per-tree file once, and the backend re-asserts every card's own stored key into that file at start — the card is the source of truth, because the clients already dial with it, so a leftover file can never outvote it. Regenerating a script (the card's `existing_key` is now passed in) likewise cannot mint or adopt a different key. (2) Hermes profiles bound `model.api_key` to `${HERMES_MODEL_API_KEY}`, but Hermes resolves such refs through a **cached secret scope**: the value it sent was one last seen in a request dump dated Dec 4 while the profile `.env` held the current key — and an unresolved ref is shipped verbatim as the bearer token, so every turn died on 401, which surfaced in the chat as "update your API key in Settings → Providers" when no key was wrong anywhere the user could see. Profiles now get the card's key **literally** — Strata, llama.cpp/vLLM/LM Studio, the LiteLLM gateway and the cloud-endpoint profiles alike — with the `.env` mirror still written (before the config, not after) for anything else that reads the profile, and `_verify_hermes_key_ref()` asks Hermes what the setting actually resolves to and re-writes the literal key when it isn't the card's.
+
+# [0.5.447] - 2026-12-10
+
+- **Fixed: the chat going silent when the AppImage and the installed Manager take turns on one machine.** Each kept its OWN `config/services.json` (config lived next to the code), so the same card could exist on different ports (8080 vs 8015), cards made on one were invisible to the other, and the Hermes profile created under one kept calling the other's dead port — retries, auto-recovery cycles, silence. Config is now ONE shared tree: `LLM_MANAGER_CONFIG_DIR` points every variant at `~/.local/share/llm-manager/config` (set by AppRun for the private stack and the `install-service` units, and by `setup.sh`-generated user units); plain repo/dev runs keep the historic next-to-code `config/` default. The tree seeds itself once (AppImage: from the old in-payload `app/config`; setup.sh: from the repo's `config/`) and no longer lives inside the rsync'd payload at all. Stack snapshots/restore handle a config tree outside the repo (members keep the stable `config/` archive prefix; restore writes them into `CONFIG_DIR`). Every Manager variant now reads the same `services.json`, so each card has exactly one Hermes profile, and the Strata profile re-binds model/port on every chat open — a stale profile self-heals instead of freezing a dead port forever.
+
+# [0.5.446] - 2026-12-10
+
+- **Added: in-window switch between the AppImage and an installed Manager.** When the AppImage finds Manager user-services on the machine (classic `vllm-manager-*` units or its own `install-service` units), the dashboard window shows a small floating pill, bottom-left: **Manager service: off/on**. Hovering pops an explanation of the swap: **on** = the installed services start at login and the AppImage attaches to them (they keep running when the window closes); **off** = nothing at login and the AppImage runs its own private Manager again. Clicking shells out to the new AppRun subcommand `service [status|on|off]` — one switch serves GUI and terminal alike. `on` retires the private stack **before** `enable --now` (the unit and the private backend would fight for the unit's backend port), reads the unit's own `Environment=PORT` so the attach probe finds it wherever it listens, and waits for `/api/totals` before restarting the frontend pointed at it. `off` disables the units and **waits for the service backend to exit** (its stop handler gets ~45 s for model unload) before rebinding — closing the `EADDRINUSE` race where the private backend tried to bind a still-held port and silently died. No pill at all when no services are installed.
+
+# [0.5.445] - 2026-12-10
+
+- **Added: SearXNG engine picker on the installer card.** A **Search engines** button opens a filterable checkbox list of every engine the image ships (~360): checked = enabled, gray = disabled, with category hints and a live enabled-count. Edits stage locally (Apply/Revert appear); **Apply** sends one `POST /api/installer/searxng/engines {updates:[{name,disabled}]}`, which merges the changes into `~/.llm-manager/searxng/settings.yml` as override entries — the image's own defaults stay untouched, so a SearXNG upgrade never loses your choices — then restarts the container **only if it was already running** (a stopped SearXNG picks the changes up at next start, nothing silently starts). `GET /api/installer/searxng/engines` reads effective state (defaults ⊕ overrides); the defaults come from the image's packaged `searx/settings.yml` via `docker exec` while running, and are cached host-side (`~/.llm-manager/searxng/engines_cache.json`) on first read so the list still works while the container is stopped. The container's entrypoint re-owns `/etc/searxng` to the image user (uid 977) at every start, which used to make host-side writes of settings.yml `PermissionError` — a recovery path (`docker exec -u 0 chown`, or a throwaway container when stopped) takes ownership back and retries the write. UI strings in all 10 languages.
+
+# [0.5.444] - 2026-12-10
+
+- **Added: OpenViking card Start/Stop toggle.** The OpenViking server and its embedding service boot as systemd **user** services with the session, so they kept answering on `:1934`/`:8091` even when you weren't doing AI work. The card now has a **Stop/Start** button (`POST /api/installer/openviking/toggle {action}` → `systemctl --user stop/start openviking-server openviking-embed`, ordered so the embedder stops last and starts first) plus an amber "Stopped" badge and note; Hermes degrades gracefully (no recall/capture) while stopped. Detection was decoupled from server health — the `~/.openviking/venv` install on disk (its dist-info mtime) is install evidence, `/health` probes are just the running state — because a stopped server used to make the whole card look uninstalled (`missing: server`). Like SearXNG, closing the Manager/AppImage never touches these services; the toggle is the switch.
+
+# [0.5.443] - 2026-12-10
+
+- **Added: SearXNG installer card** (Agents group). SearXNG is a self-hosted metasearch engine: one private search API on `127.0.0.1:8899` (JSON format, limiter off, bing/brave/yahoo enabled) that research agents — Local Research Agents, search MCP servers — query instead of scraping DuckDuckGo. Install pulls `searxng/searxng:latest`, writes `~/.llm-manager/searxng/settings.yml` (auto-injects a generated `secret_key` — the image refuses to start on the default — and normalizes settings-dir ownership so the container's uid 1002 and the host user can both write it), and runs the container with `--restart unless-stopped`, loopback-only port binding. The card shows Running/Stopped, has a **Start/Stop toggle**, Uninstall, and its own log viewer; because the container lives under the Docker daemon it **keeps running after the Manager/AppImage closes** — the card's toggle is the switch. Full status in `/api/installer/status` → `searxng: {installed, running, api_ok, docker, port, container, dir}`; endpoints `POST /api/installer/searxng`, `POST /api/installer/searxng/toggle {action}`, uninstall via the shared `/api/installer/uninstall (kind: searxng)`. Titles/descriptions in all 10 languages; appears in the card-visibility picker.
+
+# [0.5.442] - 2026-12-10
+
+- **Changed: closing the AppImage (or any Manager stop) no longer unloads your models.** Models cost minutes to load and run detached; evicting them because the control panel closed surprised users, and the behavior differed between the AppImage (unload) and the classic install (survive). Now both leave models running until you explicitly unload: the dashboard **Unload all** button, `AppImage stop --all`, or `POST /api/stop_all`. A new **"Unload on quit"** checkbox next to Unload-all restores the old closed-system behavior durably (dashboard setting `child_care_on_stop`); `LLM_MANAGER_CHILD_CARE=1/0` overrides it for scripts.
+
+# [0.5.441] - 2026-12-10
+
+- **Fixed (root cause): Copy anywhere in the AppImage window — including web tabs.** QtWebEngine gates `navigator.clipboard.writeText` behind the *clipboard-sanitized-write* permission, which it never answers: a page-side write was denied (NotAllowedError) or hung. The window now auto-grants that permission via Qt 6.8+ `QWebEnginePermission` (`permissionRequested`) on **every** view — dashboard and web tabs alike — so any embedded page's native Copy buttons work with no page-side code. Note Blink rejects `writeText` without a user activation, so no-gesture calls still reject by design. Also detached pywebview's legacy `featurePermissionRequested` handler, which crashed the window (TypeError → PyQt abort) the moment any permission request fired.
+
+# [0.5.440] - 2026-12-10
+
+- **Fixed (take 2): Copy buttons in the AppImage window.** Live testing on the shipped engine showed QtWebEngine denies BOTH page-side clipboard APIs — `navigator.clipboard.writeText` rejects (NotAllowedError) or hangs forever, and `execCommand('copy')` returns false. The window now exposes a native clipboard bridge (`gui.py` js_api `copy_text` → `QApplication.clipboard()` on the main thread) and `copyText()` prefers it inside the window. The web path keeps a timeout race so a hung `writeText` can never wedge a button.
+
+# [0.5.439] - 2026-12-10
+
+- **Fixed: Copy buttons in the AppImage window** — QtWebEngine denies `navigator.clipboard.writeText`, so the installer-log Copy and the CPU-power command copy silently did nothing (the CPU one even showed "Copied"). A shared `copyText()` helper now falls back to the legacy copy command, which QtWebEngine allows; the "Copied" feedback only appears when the text actually landed.
+
+# [0.5.438] - 2026-12-10
+- **Alerts history now clears.** The alerts dialog got a **Clear** button
+  (POST `/api/alerts` with `clear_history: true`), and alerts older than
+  7 days age out of the history on their own. Before, the in-memory history
+  only shrank when the backend restarted or the 30-entry cap pushed entries
+  out — since the web dashboard and the AppImage window attach to the same
+  backend, restarting either UI kept showing the same old alerts with no
+  way to dismiss them.
+
+# [0.5.437] - 2026-12-10
+- **New language: Hindi (हिन्दी)** — a complete 938-key dictionary in
+  `frontend/lib/i18n.tsx` (every UI string, dialogs, tooltips and installer
+  copy included). The language picker takes a 10th entry; keys missing from
+  any locale still fall back to English, so coverage gaps never blank the UI.
+
+# [0.5.436] - 2026-12-10
+- Perf (AppImage window): the GUI now runs on **persistent WebEngine
+  profiles**. Before, pywebview defaulted to private mode and every tab
+  used Qt WebEngine's off-the-record profile — no disk cache at all, so
+  every launch and every chat-tab open re-fetched and re-parsed the whole
+  Next.js bundle. HTTP cache, cookies and localStorage now live under
+  `$HOME_DIR/webcache/{main,tabs}`. Also passes
+  `--enable-gpu-rasterization --enable-zero-copy` to Chromium (the window
+  already renders through ANGLE on the GPU — verified `ANGLE (AMD Radeon
+  RX 9070, gfx1201)` — these cut raster CPU on repaints; forcing ANGLE's
+  Vulkan backend was tested and crashes on RDNA4, so it stays default).
+
+# [0.5.435] - 2026-12-10
+
+# Fixed
+- **Upgrading an AppImage now actually takes effect on the next start.**
+  `start` used to reuse the still-running frontend after syncing a new
+  payload, but Next proxies the static manifest frozen when the process
+  spawned — so the browser kept loading the PREVIOUS build's JS (new chunks
+  404'd, old UI persisted, e.g. chat tabs still titled 'Chat'). AppRun now
+  detects a just-synced payload and restarts its own stack (an attached
+  external Manager is left alone).
+
+# [0.5.434] - 2026-12-10
+
+# Changed
+- **In-app chat tabs are named after their engine.** The sidebar Chat row
+  opened a tab titled 'Chat' and the dashboard Chat tab's Web UI button one
+  titled 'Hermes Web UI'. Both now pass the engine label the row already
+  shows — Strata, LM Studio, llama.cpp, vLLM... — so every chat tab says
+  which engine it talks to (media tabs already did: ComfyUI, Radiance...).
+  The cloud card's chat button titles its tab with the selected endpoint's
+  display name instead of 'Chat'. The loader→display-name map is now ONE
+  shared module (lib/engine-label.ts); the sidebar and the service picker
+  each kept a private copy before.
+- **One chat tab per engine.** gui.py keyed webui tabs by host only, so all
+  Hermes webapp profiles shared the single :9120 tab — clicking LM Studio
+  after Strata just refocused Strata. Hermes launch links carry their profile
+  in the fragment, and the profile is the engine binding, so the tab key is
+  now host+profile: each engine gets its own titled, live tab, and
+  re-clicking the same engine still re-focuses instead of reloading.
+
+# [0.5.433] - 2026-12-10
+
+# Changed
+- **AppImage tab bar blends with the page.** The Qt tab strip used to be a
+  boxed, lighter-grey band that clashed with the dashboard. It now paints
+  the dashboard's own canvas colour (widget-level palette + QSS, since
+  QSS alone is a no-op on subclassed QWidgets) and the tabs are pills:
+  transparent when unselected, a soft raised fill plus a dashboard-blue
+  accent underline when selected, subtle hover, and no Fusion baseline
+  under the bar. Both light and dark variants mirror globals.css tokens.
+- **Qt chrome follows the dashboard theme live.** New `set_theme(dark|
+  light)` pywebview-bridge call: the frontend pushes its theme on boot and
+  whenever you toggle it (also re-sent on `pywebviewready` to survive
+  bridge-timing races). The app palette, context menus, tooltips and
+  QtWebEngine native popups restyle with it — previously they were pinned
+  dark regardless.
+
 # [0.5.432] - 2026-12-09
 
 # Fixed

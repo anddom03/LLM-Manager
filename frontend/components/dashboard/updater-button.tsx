@@ -13,7 +13,46 @@ import { announceMenuOpen, onCloseOtherMenus } from './menu-coordinator';
 // dialog. Rendered in the single top header row, next to the style pickers,
 // the language picker and the Hugging Face / Unload All buttons; it used to
 // sit in the sidebar header next to the language toggle.
-export function UpdaterButton() {
+// Self-update availability (0.5.455, shell-aware since 0.5.456): the AppImage
+// payload is read-only with no git checkout, so the updater cannot work there.
+// The backend's /api/updater/mode covers the standalone case, but AppRun also
+// ATTACHES the AppImage window to an already-running installer backend on
+// :9000 — which truthfully says "self-update works" while the user is looking
+// at the AppImage. So the shell decides first: the AppImage's pywebview bridge
+// exposes app_kind() === 'appimage' (scripts/appimage/gui.py), and any
+// pywebview window is an AppImage window (the installer has no pywebview GUI).
+let modeCache: Promise<boolean> | null = null;
+export function useSelfUpdate(): boolean {
+  const [ok, setOk] = useState(true);
+  useEffect(() => {
+    const w = window as unknown as {
+      pywebview?: { api?: { app_kind?: () => Promise<string> } };
+    };
+    const shellChecks = () => {
+      if (w.pywebview) {
+        const kind = w.pywebview.api?.app_kind;
+        if (kind) { void kind.call(w.pywebview.api).then(k => { if (k === 'appimage') setOk(false); }).catch(() => setOk(false)); }
+        else setOk(false); // pywebview without app_kind = older AppImage build
+        return true;
+      }
+      return false;
+    };
+    if (!shellChecks()) {
+      window.addEventListener('pywebviewready', () => shellChecks(), { once: true });
+      if (!modeCache) {
+        modeCache = fetch(getApiUrl('/api/updater/mode'))
+          .then(r => r.json())
+          .then(d => d.self_update !== false)
+          .catch(() => true); // fetch failed: assume the normal (installer) case
+      }
+      void modeCache.then(v => { if (!v) setOk(false); });
+    }
+  }, []);
+  return ok;
+}
+
+export function UpdaterButton({ menuChannel }: { menuChannel?: string } = {}) {
+  const selfUpdate = useSelfUpdate();
   const { t } = useLang();
 
   interface UpdateCheck {
@@ -54,8 +93,8 @@ export function UpdaterButton() {
   }, []);
 
   // Only one top-right popout at a time (Update-All progress auto-opens).
-  useEffect(() => { if (updateCheck !== null) announceMenuOpen('updater-dialog'); }, [updateCheck]);
-  useEffect(() => onCloseOtherMenus('updater-dialog', () => setUpdateCheck(null)), []);
+  useEffect(() => { if (updateCheck !== null) { announceMenuOpen('updater-dialog', menuChannel); if (!menuChannel) announceMenuOpen('updater-dialog', 'settings'); } }, [updateCheck, menuChannel]);
+  useEffect(() => onCloseOtherMenus('updater-dialog', () => setUpdateCheck(null), menuChannel), [menuChannel]);
 
   const checkForUpdates = async () => {
     setChecking(true);
@@ -151,6 +190,8 @@ export function UpdaterButton() {
       setUpdating(false);
     }
   };
+
+  if (!selfUpdate) return null;
 
   return (
     <>

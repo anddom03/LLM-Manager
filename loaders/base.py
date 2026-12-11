@@ -12,10 +12,12 @@ from platform_compat import IS_WINDOWS
 # Platform config (machine-specific knobs, auto-created with sane defaults)
 # ---------------------------------------------------------------------------
 
-PLATFORM_CONFIG_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    'config', 'platform.json'
-)
+# One shared config tree: LLM_MANAGER_CONFIG_DIR (set by the AppImage and the
+# service units) points every Manager variant at the same directory. Unset
+# (plain repo/dev runs) keeps the historic config/ next to the code.
+PLATFORM_CONFIG_DIR = (os.environ.get('LLM_MANAGER_CONFIG_DIR')
+                       or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config'))
+PLATFORM_CONFIG_FILE = os.path.join(PLATFORM_CONFIG_DIR, 'platform.json')
 
 DEFAULT_PLATFORM_CONFIG = {
     # Where to look for HF safetensors models (vLLM)
@@ -222,6 +224,44 @@ def _scripts_dir(cfg=None):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         d = os.path.join(repo_root, d)
     return d
+
+
+def _secrets_dir(cfg=None):
+    """Where per-service secrets (Strata/Radiance API keys) live.
+
+    Same shared-tree rule as the config: LLM_MANAGER_CONFIG_DIR points every
+    Manager variant (the installed service, the AppImage private stack and its
+    units) at one directory, so a card has exactly ONE key no matter which
+    Manager starts it. With the key file next to the code instead, each variant
+    minted and read its own: the container came up with one key, Hermes was
+    handed the other, and every chat to that card died with
+    HTTP 401 "missing or wrong API key".
+    """
+    cfg = cfg or load_platform_config()
+    d = expand(cfg.get('service_key_dir') or os.path.join(PLATFORM_CONFIG_DIR, 'keys'))
+    if not os.path.isabs(d):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        d = os.path.join(repo_root, d)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def service_key_file(kind, key, cfg=None):
+    """Path of a service's API-key file, adopting the legacy per-code-tree one.
+
+    The first call after the move copies scripts/generated/<kind>_<key>.key, so
+    an existing card keeps the key its clients already use.
+    """
+    path = os.path.join(_secrets_dir(cfg), f'{kind}_{key}.key')
+    if not os.path.exists(path):
+        legacy = os.path.join(_scripts_dir(cfg), f'{kind}_{key}.key')
+        if os.path.exists(legacy):
+            try:
+                shutil.copyfile(legacy, path)
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    return path
 
 
 def pid_file(key, cfg=None):
