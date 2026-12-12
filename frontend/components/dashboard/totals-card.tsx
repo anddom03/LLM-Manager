@@ -35,12 +35,8 @@ interface TotalsData {
   avg_input_per_week?: number;
   avg_output_per_week?: number;
   active_seconds?: number;
-  avg_input_per_active_day?: number;
-  avg_output_per_active_day?: number;
-  avg_input_per_active_week?: number;
-  avg_output_per_active_week?: number;
-  avg_input_per_active_month?: number;
-  avg_output_per_active_month?: number;
+  avg_input_per_month?: number;
+  avg_output_per_month?: number;
   comfyui_images?: number;
   comfyui_videos?: number;
   comfyui_audio?: number;
@@ -68,11 +64,12 @@ function fmtTokens(n: number): string {
 }
 
 // Cumulative generation since the manager's first run on this host: total /
-// input / output tokens, per-day and per-week averages (over TIME IN USE —
-// the time the services were actually running, so idle nights don't dilute
-// them), plus energy and total cost (cost uses the same $/kWh setting as the
-// power section of the throughput card). The backend accumulates deltas via
-// its 5 s background poller — see /api/totals in app.py.
+// input / output tokens, per-day/week/month averages over the calendar span
+// since that "Since" date (the whole period, idle time included — the same
+// basis as the "· N days" readout), plus energy and total cost (cost uses the
+// same $/kWh setting as the power section of the throughput card). The
+// backend accumulates deltas via its 5 s background poller — see /api/totals
+// in app.py.
 export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
   const { t } = useLang();
   const { currency } = useCurrency();
@@ -180,6 +177,20 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
       localStorage.setItem('dashboard.cloudCompareOpen', cloudOpen ? '1' : '0');
     } catch {}
   }, [cloudOpen]);
+  // Cloud-comparison window: which RATE gets priced (Day/Week/Month).
+  // Default month — cloud pricing is quoted monthly, and flat-plan
+  // comparisons only line up at that window. Persisted like the tier.
+  const [cloudPeriod, setCloudPeriod] = useState<'day' | 'week' | 'month'>(() => {
+    try {
+      const s = localStorage.getItem('dashboard.cloudComparePeriod');
+      return s === 'day' || s === 'week' ? s : 'month';
+    } catch {
+      return 'month';
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('dashboard.cloudComparePeriod', cloudPeriod); } catch {}
+  }, [cloudPeriod]);
 
   if (!data) {
     return (
@@ -203,18 +214,41 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
     ? Math.max(data.active_seconds / 3600, 1)
     : Math.max((data.days ?? 0) * 24, 1);
   const avgCostPerHour = cost !== null ? cost / hoursEff : null;
-  // Cloud comparison: what this period's actual usage would cost at the
-  // selected cloud list prices (USD). The "x local" ratio only makes sense
-  // in USD — the local cost is expressed in the card's currency.
+  // Cloud comparison: what the selected window's token RATE would cost at
+  // the chosen cloud list prices (USD). The window is the Day/Week/Month
+  // toggle; its sizes are the card's own Since-Date averages, and the local
+  // energy cost is scaled to the same window, so flat-plan fees, cap
+  // percentages and the "x local" ratio compare like with like (a raw
+  // 7.6-day period against a $20/mo plan would not). The "x local" ratio
+  // only makes sense in USD — the local cost is in the card's currency.
   const cloudTier = tierById(cloudTierId);
+  const periodDays = cloudPeriod === 'day' ? 1 : cloudPeriod === 'week' ? 7 : 30;
+  const periodIn =
+    ((cloudPeriod === 'day'
+      ? data?.avg_input_per_day
+      : cloudPeriod === 'week'
+        ? data?.avg_input_per_week
+        : data?.avg_input_per_month) ?? 0);
+  const periodOut =
+    ((cloudPeriod === 'day'
+      ? data?.avg_output_per_day
+      : cloudPeriod === 'week'
+        ? data?.avg_output_per_week
+        : data?.avg_output_per_month) ?? 0);
+  // Same-window local cost: card cost / floored install span x window —
+  // exactly the scaling the token averages use.
+  const localCostWindow =
+    currency === 'USD' && cost !== null
+      ? (cost / Math.max(data?.days ?? 0, 1)) * periodDays
+      : null;
   const cloudQuote =
     cloudTier && data
       ? quoteCloud(
           cloudTier,
-          data.input_tokens ?? 0,
-          data.output_tokens ?? 0,
-          data.days ?? 0,
-          currency === 'USD' ? cost : null,
+          periodIn,
+          periodOut,
+          periodDays,
+          localCostWindow,
           data.cache_hit_pct,
         )
       : null;
@@ -289,9 +323,10 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               </span>
             ) : null}
           </span>
-          {/* Generation time: the denominator behind the active-day/week
-              averages — the time the services were actually generating
-              (work-gated timer, not uptime). */}
+          {/* Generation time for reference (work-gated timer, not uptime).
+              The day/week/month averages divide by the full Since Date span,
+              NOT by this — it is here to show how much of that span was
+              actually spent generating. */}
           {data.active_seconds ? (
             <span className="flex items-center gap-1 text-xs text-muted-foreground">
               <span className="font-mono">
@@ -340,9 +375,9 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
                   column - the total or any day/week/month row - is enough to
                   read them, and the rows dropped their own tooltips. */}
               <div className="mt-1 space-y-0.5 font-mono text-[11px] text-popover-foreground/70">
-                <div>{t('tot.avgPerDay')} {(data.avg_input_per_active_day ?? 0).toLocaleString()}</div>
-                <div>{t('tot.avgPerWeek')} {(data.avg_input_per_active_week ?? 0).toLocaleString()}</div>
-                <div>{t('tot.avgPerMonth')} {(data.avg_input_per_active_month ?? 0).toLocaleString()}</div>
+                <div>{t('tot.avgPerDay')} {(data.avg_input_per_day ?? 0).toLocaleString()}</div>
+                <div>{t('tot.avgPerWeek')} {(data.avg_input_per_week ?? 0).toLocaleString()}</div>
+                <div>{t('tot.avgPerMonth')} {(data.avg_input_per_month ?? 0).toLocaleString()}</div>
               </div>
               <div className="mt-1 text-[11px] leading-snug text-popover-foreground/70">
                 {t('tot.inputHint')}
@@ -355,7 +390,7 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               {t('tot.avgPerDay')}
             </span>
             <span className="font-mono text-foreground">
-              {fmtTokens(data.avg_input_per_active_day ?? 0)}
+              {fmtTokens(data.avg_input_per_day ?? 0)}
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2 pl-3">
@@ -364,7 +399,7 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               {t('tot.avgPerWeek')}
             </span>
             <span className="font-mono text-foreground">
-              {fmtTokens(data.avg_input_per_active_week ?? 0)}
+              {fmtTokens(data.avg_input_per_week ?? 0)}
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2 pl-3">
@@ -373,7 +408,7 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               {t('tot.avgPerMonth')}
             </span>
             <span className="font-mono text-foreground">
-              {fmtTokens(data.avg_input_per_active_month ?? 0)}
+              {fmtTokens(data.avg_input_per_month ?? 0)}
             </span>
           </div>
         </div>
@@ -397,9 +432,9 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
                   column - the total or any day/week/month row - is enough to
                   read them, and the rows dropped their own tooltips. */}
               <div className="mt-1 space-y-0.5 font-mono text-[11px] text-popover-foreground/70">
-                <div>{t('tot.avgPerDay')} {(data.avg_output_per_active_day ?? 0).toLocaleString()}</div>
-                <div>{t('tot.avgPerWeek')} {(data.avg_output_per_active_week ?? 0).toLocaleString()}</div>
-                <div>{t('tot.avgPerMonth')} {(data.avg_output_per_active_month ?? 0).toLocaleString()}</div>
+                <div>{t('tot.avgPerDay')} {(data.avg_output_per_day ?? 0).toLocaleString()}</div>
+                <div>{t('tot.avgPerWeek')} {(data.avg_output_per_week ?? 0).toLocaleString()}</div>
+                <div>{t('tot.avgPerMonth')} {(data.avg_output_per_month ?? 0).toLocaleString()}</div>
               </div>
               <div className="mt-1 text-[11px] leading-snug text-popover-foreground/70">
                 {t('tot.outputHint')}
@@ -412,7 +447,7 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               {t('tot.avgPerDay')}
             </span>
             <span className="font-mono text-foreground">
-              {fmtTokens(data.avg_output_per_active_day ?? 0)}
+              {fmtTokens(data.avg_output_per_day ?? 0)}
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2 pl-3">
@@ -421,7 +456,7 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               {t('tot.avgPerWeek')}
             </span>
             <span className="font-mono text-foreground">
-              {fmtTokens(data.avg_output_per_active_week ?? 0)}
+              {fmtTokens(data.avg_output_per_week ?? 0)}
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2 pl-3">
@@ -430,7 +465,7 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               {t('tot.avgPerMonth')}
             </span>
             <span className="font-mono text-foreground">
-              {fmtTokens(data.avg_output_per_active_month ?? 0)}
+              {fmtTokens(data.avg_output_per_month ?? 0)}
             </span>
           </div>
         </div>
@@ -491,9 +526,11 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
         </div>
       </div>
 
-      {/* Cloud comparison: the period's actual token usage priced at the
-          selected cloud provider's list prices (USD, Dec 2026). Collapsible
-          like the Archives row; open by default while an offering is picked. */}
+      {/* Cloud comparison: the selected Day/Week/Month token RATE priced at
+          the chosen cloud provider's list prices (USD, Dec 2026), with flat
+          fees/caps and the local energy cost prorated to the same window.
+          Collapsible like the Archives row; open by default while an
+          offering is picked. */}
       <div className="mt-2 pt-2 border-t border-border/40 text-xs">
         <div className="flex items-center gap-2">
           <button
@@ -507,11 +544,30 @@ export function TotalsCard({ pollSeconds }: { pollSeconds?: number }) {
               className={`h-3 w-3 text-muted-foreground transition-transform ${cloudOpen ? 'rotate-180' : ''}`}
             />
           </button>
+          {/* Window toggle: price the daily / weekly / monthly RATE (the
+              card's Since-Date averages), not the raw ledger totals. */}
+          <span className="ml-auto flex items-center gap-0.5 shrink-0">
+            {(['day', 'week', 'month'] as const).map((p) => (
+              <button
+                key={p}
+                type="button"
+                title={t('tot.cloudCompare')}
+                onClick={() => setCloudPeriod(p)}
+                className={`px-1.5 py-0.5 text-[10px] rounded-md border transition-colors ${
+                  cloudPeriod === p
+                    ? 'border-primary/60 bg-accent text-foreground'
+                    : 'border-border/50 text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {t(p === 'day' ? 'tot.periodDay' : p === 'week' ? 'tot.periodWeek' : 'tot.periodMonth')}
+              </button>
+            ))}
+          </span>
           <CustomSelect
             value={cloudTierId}
             onChange={(v) => setCloudTierId(v)}
             title={t('tot.cloudNote', { asOf: CLOUD_PRICING_AS_OF })}
-            className="ml-auto max-w-[240px]"
+            className="max-w-[240px]"
             triggerClassName="w-full border border-border bg-background px-1.5 py-0.5 font-mono text-[11px]"
             // The optgroup captions became disabled header rows — as close as
             // a div listbox gets.

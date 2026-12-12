@@ -31,6 +31,15 @@ class LlamaCppLoader(Loader):
     # Perf-preset dropdown catalog, ordered by expected impact (see base.Loader).
     # Flag vocabulary verified against the installed llama-server --help
     # (-fa takes on|off|auto; --load-mode replaces the old --mlock/--no-mmap).
+    # Baseline: FA on for the GPU vendors (this build's 'auto' already picks it
+    # on, so the arm just pins what auto does); the measured-optimal Arc trio
+    # for Intel. Nothing baseline for pure-CPU runs.
+    perf_defaults = {
+        'amd':    ['fa-on'],
+        'nvidia': ['fa-on'],
+        'intel':  ['sycl-big-batch', 'sycl-l0', 'sycl-icl'],
+        'cpu':    [],
+    }
     perf_presets = [
         {'id': 'default', 'label': 'Engine default',
          'note': 'No extra flags — llama.cpp auto-picks load mode and attention paths.'},
@@ -49,6 +58,9 @@ class LlamaCppLoader(Loader):
         {'id': 'blas-kernels', 'label': 'BLAS GEMM kernels', 'vendors': ['amd', 'nvidia'],
          'env': {'GGML_CUDA_FORCE_CUBLAS': '1'},
          'note': 'Force cuBLAS/rocBLAS matmul — the other half of the MMQ A/B pair.'},
+        {'id': 'pdl-off', 'label': 'Kernel PDL off', 'vendors': ['nvidia'],
+         'env': {'GGML_CUDA_PDL': '0'},
+         'note': 'Programmatic Dependent Launch chains CUDA kernels with less sync overhead on recent NVIDIA GPUs — on by default where supported; off is the clean A/B baseline (env read in ggml-cuda.cu; no-op on builds compiled without PDL).'},
         {'id': 'load-mlock', 'label': 'mlock weights',
          'args': ['--load-mode mlock'],
          'note': 'Pin weights in RAM (no swap/eviction under memory pressure; slower load).'},

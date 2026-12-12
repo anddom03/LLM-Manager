@@ -2,7 +2,7 @@
 
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Play, Square, FileText, HardDrive, Trash2, Gauge, Loader2, ChevronDown, RotateCcw } from 'lucide-react';
+import { Play, Square, FileText, HardDrive, Gauge, Loader2, ChevronDown, RotateCcw } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -446,6 +446,15 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
   // Ordered multi-select: the array IS the load order — the flags bake into
   // the start script in this sequence, and the numbers on the rows show it.
   const [perfValue, setPerfValue] = useState<string[]>([]);
+  // The vendor baseline arms (GET 'defaults'): shown pre-selected with a
+  // 'dflt' badge while perfValue is unset — and baked by the start script
+  // then too (server-side perf_entries resolves the same way). Explicit
+  // states: ['default'] = engine-only (baseline suppressed), [ids] = exactly
+  // those arms, [] = untouched → vendor baseline.
+  const [perfDefaults, setPerfDefaults] = useState<string[]>([]);
+  const perfEngineOnly = perfValue.includes('default');
+  const perfBaselineOn = perfValue.length === 0;
+  const perfSelected = perfEngineOnly ? [] : (perfBaselineOn ? perfDefaults : perfValue);
   const [perfSaving, setPerfSaving] = useState(false);
   const [perfLoaded, setPerfLoaded] = useState(false);
   // The GPU vendor(s) this service sits on. Derived straight from the card
@@ -468,7 +477,7 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
     let live = true;
     fetch(getApiUrl(`/api/service/${serviceKey}/perf-presets`))
       .then((r) => r.json())
-      .then((d) => { if (live && d?.success) { setPerfPresets(d.presets || []); setPerfVendorsLive(Array.isArray(d.vendors) ? d.vendors : (d.vendor ? [d.vendor] : [])); setPerfVendorSupport(d.vendor_support || {}); setPerfValue(Array.isArray(d.current) ? d.current : (d.current && d.current !== 'default' ? [d.current] : [])); setPerfLoaded(true); } })
+      .then((d) => { if (live && d?.success) { setPerfPresets(d.presets || []); setPerfVendorsLive(Array.isArray(d.vendors) ? d.vendors : (d.vendor ? [d.vendor] : [])); setPerfVendorSupport(d.vendor_support || {}); setPerfValue(Array.isArray(d.current) ? d.current : (d.current ? [d.current] : [])); setPerfDefaults(Array.isArray(d.defaults) ? d.defaults : []); setPerfLoaded(true); } })
       .catch(() => {});
     return () => { live = false; };
   }, [serviceKey, service.loader, resetNonce]);
@@ -487,14 +496,24 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
     finally { setPerfSaving(false); }
   }
   function togglePerfArm(id: string) {
-    const i = perfValue.indexOf(id);
-    savePerfArms(i >= 0 ? perfValue.filter((x) => x !== id) : [...perfValue, id]);
+    // Materialize what the card SHOWS (the vendor baseline when untouched),
+    // flip this row, then collapse back to the implicit baseline when the
+    // result equals it again — so 'everything back to default' is one click.
+    const base = perfSelected.slice();
+    const i = base.indexOf(id);
+    const next = i >= 0 ? base.filter((x) => x !== id) : [...base, id];
+    const sameAsBaseline =
+      next.length === perfDefaults.length && perfDefaults.every((x) => next.includes(x));
+    savePerfArms(sameAsBaseline ? [] : next);
+  }
+  function toggleEngineOnly() {
+    savePerfArms(perfEngineOnly ? [] : ['default']);
   }
   function movePerfArm(id: string, dir: -1 | 1) {
-    const i = perfValue.indexOf(id);
+    const next = perfSelected.slice();
+    const i = next.indexOf(id);
     const j = i + dir;
-    if (i < 0 || j < 0 || j >= perfValue.length) return;
-    const next = perfValue.slice();
+    if (i < 0 || j < 0 || j >= next.length) return;
     [next[i], next[j]] = [next[j], next[i]];
     savePerfArms(next);
   }
@@ -1110,29 +1129,6 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
     }
   };
 
-  const handleRemove = async () => {
-    if (!window.confirm(
-      t('sd.removeConfirm', { name: service.name })
-    )) {
-      return;
-    }
-    setIsLoading(true);
-    try {
-      const response = await fetch(getApiUrl(`/api/service/${serviceKey}/remove`), { method: 'POST' });
-      const result = await readJson<{ success: boolean; message?: string }>(response);
-      if (result.success) {
-        toast.success(t('sd.removeSuccess'));
-        onRemoved?.(serviceKey);
-      } else {
-        toast.error(t('sd.removeFailed', { msg: result.message || t('page.unknownError') }));
-      }
-    } catch (error) {
-      toast.error(t('sd.removeFailed', { msg: error instanceof Error ? error.message : t('page.unknownError') }));
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   const handleAddToHermes = async () => {
     setIsLoading(true);
     try {
@@ -1230,6 +1226,7 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
                   const v = VENDOR_CHIP[k];
                   return (
                     <span key={k}
+                      title={`${v.label}: ${lvl === 'yes' ? t('vendorChipYes') : lvl === 'partial' ? t('vendorChipPartial') : t('vendorChipNone')}`}
                       className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${isActive ? v.on : v.off}`}>
                       {v.label} {lvl === 'yes' ? '✓' : lvl === 'partial' ? '◐' : '✗'}
                     </span>
@@ -1239,8 +1236,12 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
             <span className="truncate text-[10px] text-muted-foreground">{t('sd.flagsVendorNote')}</span>
           </span>
         )}
-        {perfValue.length > 0 && (
-          <span className="rounded bg-primary/15 px-1 text-[10px] font-medium text-primary">{perfValue.length}</span>
+        {perfSelected.length > 0 && (
+          <span className="rounded bg-primary/15 px-1 text-[10px] font-medium text-primary">{perfSelected.length}</span>
+        )}
+        {perfSelected.length > 0 && perfBaselineOn && (
+          <span title={t('sd.perfBaselineNote')}
+            className="rounded bg-emerald-500/15 px-1 text-[10px] font-medium text-emerald-500">{t('sd.perfDefaultTag')}</span>
         )}
         {perfValue.length > 0 && !perfOpen && (
           <button type="button" disabled={perfSaving} onClick={(e) => { e.stopPropagation(); savePerfArms([]); }}
@@ -1267,41 +1268,63 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
       </div>
       {perfOpen && (
         <div className="flex max-h-[260px] flex-col gap-1 overflow-y-auto pr-0.5">
-          {perfPresets.filter((p) => p.id !== 'default').map((p) => {
-            const idx = perfValue.indexOf(p.id);
-            const on = idx >= 0;
-            return (
-              <div key={p.id} role="button" tabIndex={0} title={p.note || undefined}
-                onClick={() => !perfSaving && togglePerfArm(p.id)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') togglePerfArm(p.id); }}
-                className={`flex w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs ${on ? 'border-primary/50 bg-primary/10' : 'border-input bg-transparent hover:bg-accent/40'}`}>
-                <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-mono ${on ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
-                  {on ? idx + 1 : '+'}
-                </span>
-                <span className="flex-1 truncate">{p.label}</span>
-                {p.cpu_mode === 'cpu' && (
-                  <span className="shrink-0 rounded bg-transparent px-1 text-[9px] text-amber-500 ring-1 ring-amber-500/40">{t('sd.flagsCpuTag')}</span>
-                )}
-                {p.cpu_mode === 'hybrid' && (
-                  <span className="shrink-0 rounded bg-transparent px-1 text-[9px] text-sky-500 ring-1 ring-sky-500/40">{t('sd.flagsHybridTag')}</span>
-                )}
-                {on && (
-                  <span className="flex shrink-0 gap-0.5">
-                    <span role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); movePerfArm(p.id, -1); }}
-                      className="px-0.5 text-muted-foreground hover:text-foreground">▲</span>
-                    <span role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); movePerfArm(p.id, 1); }}
-                      className="px-0.5 text-muted-foreground hover:text-foreground">▼</span>
+          {(() => {
+            // Vendor baseline rows float to the top, in baseline order; the
+            // rest keep the catalog's impact order.
+            const arms = perfPresets.filter((p) => p.id !== 'default');
+            const ordered: typeof arms = [];
+            for (const id of perfDefaults) { const p = arms.find((a) => a.id === id); if (p) ordered.push(p); }
+            for (const p of arms) if (!perfDefaults.includes(p.id)) ordered.push(p);
+            return ordered.map((p) => {
+              const idx = perfSelected.indexOf(p.id);
+              const on = idx >= 0;
+              return (
+                <div key={p.id} role="button" tabIndex={0} title={p.note || undefined}
+                  onClick={() => !perfSaving && togglePerfArm(p.id)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') togglePerfArm(p.id); }}
+                  className={`flex w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs ${on ? (perfBaselineOn ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-primary/50 bg-primary/10') : 'border-input bg-transparent hover:bg-accent/40'}`}>
+                  <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-mono ${on ? (perfBaselineOn ? 'bg-emerald-600 text-white' : 'bg-primary text-primary-foreground') : 'bg-muted text-muted-foreground'}`}>
+                    {on ? idx + 1 : '+'}
                   </span>
-                )}
-              </div>
-            );
-          })}
+                  <span className="flex-1 truncate">{p.label}</span>
+                  {perfDefaults.includes(p.id) && (
+                    <span title={t('sd.perfBaselineNote')} className="shrink-0 rounded bg-transparent px-1 text-[9px] text-emerald-500 ring-1 ring-emerald-500/40">{t('sd.perfDefaultTag')}</span>
+                  )}
+                  {p.cpu_mode === 'cpu' && (
+                    <span className="shrink-0 rounded bg-transparent px-1 text-[9px] text-amber-500 ring-1 ring-amber-500/40">{t('sd.flagsCpuTag')}</span>
+                  )}
+                  {p.cpu_mode === 'hybrid' && (
+                    <span className="shrink-0 rounded bg-transparent px-1 text-[9px] text-sky-500 ring-1 ring-sky-500/40">{t('sd.flagsHybridTag')}</span>
+                  )}
+                  {on && (
+                    <span className="flex shrink-0 gap-0.5">
+                      <span role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); movePerfArm(p.id, -1); }}
+                        className="px-0.5 text-muted-foreground hover:text-foreground">▲</span>
+                      <span role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); movePerfArm(p.id, 1); }}
+                        className="px-0.5 text-muted-foreground hover:text-foreground">▼</span>
+                    </span>
+                  )}
+                </div>
+              );
+            });
+          })()}
+          <div role="button" tabIndex={0} title={t('sd.perfEngineOnlyNote')}
+            onClick={() => !perfSaving && toggleEngineOnly()}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggleEngineOnly(); }}
+            className={`flex w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs ${perfEngineOnly ? 'border-primary/50 bg-primary/10' : 'border-dashed border-input bg-transparent hover:bg-accent/40'}`}>
+            <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-mono ${perfEngineOnly ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
+              {perfEngineOnly ? '–' : '+'}
+            </span>
+            <span className="flex-1 truncate">{t('sd.perfEngineOnly')}</span>
+          </div>
         </div>
       )}
       <p className="text-xs text-muted-foreground">
-        {perfValue.length > 0
-          ? perfValue.map((id) => perfPresets.find((p) => p.id === id)?.label || id).join(' → ') + '. ' + t('sd.perfNote')
-          : (perfOpen ? '' : t('sd.flagsNoneOn'))}
+        {perfEngineOnly
+          ? (perfOpen ? t('sd.perfEngineOnlyNote') : t('sd.flagsNoneOn'))
+          : perfSelected.length > 0
+            ? perfSelected.map((id) => perfPresets.find((p) => p.id === id)?.label || id).join(' → ') + '. ' + (perfBaselineOn ? t('sd.perfBaselineNote') : t('sd.perfNote'))
+            : (perfOpen ? '' : t('sd.flagsNoneOn'))}
       </p>
     </div>
   ) : null;
@@ -1487,20 +1510,10 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
           <span className="text-[11px] text-muted-foreground whitespace-nowrap" title={t('sd.contextHint')}>
             {t('sd.context')}: <span className="font-mono text-foreground">{typeof service.context === 'number' ? service.context.toLocaleString('en-US') : '—'}</span>
           </span>
-          {/* Remove shows collapsed too, with its full label (per request).
-              The click still opens the confirm dialog, so a stray click
-              can't delete a running service. */}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="ml-auto h-6 gap-1 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={handleRemove}
-            disabled={isLoading || service.model_loading}
-            title={t('sd.removeService')}
-          >
-            <Trash2 className="h-3 w-3" />
-            {t('sd.removeService')}
-          </Button>
+          {/* The per-card Remove button is GONE (user, 2026-12-11): it sat
+              in the action row right beside Start/Stop. Removing cards now
+              happens once, from the header's "Remove Service" button
+              (components/dashboard/remove-service-dialog.tsx). */}
         </div>
       </CardHeader>
 
@@ -1991,7 +2004,7 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
                       { key: 'parallel', label: t('sd.strataStreams'), note: t('sd.strataStreamsNote'), dflt: 'auto', options: ['auto', '1', '2', '3', '4', '6', '8'] },
                       { key: 'vision', label: t('sd.strataVision'), note: t('sd.strataVisionNote'), dflt: 'on', options: ['on', 'off', 'gpu', 'cpu'] },
                     ] as const).map((f) => (
-                      <label key={f.key} className="flex flex-col gap-1" title={f.note}>
+                      <div key={f.key} className="flex flex-col gap-1" title={f.note}>
                         <span className="text-[10px] text-muted-foreground">{f.label}</span>
                         <CustomSelect
                           value={strataValue(f.key) || f.dflt}
@@ -2000,7 +2013,7 @@ export function ServiceDetail({ serviceKey, service, availableGpus = [], onViewL
                           triggerClassName="h-6 w-full min-w-0 border border-input bg-transparent text-[11px] px-1.5"
                           items={f.options.map((o) => ({ value: o, label: o === 'auto' ? t('sd.strataAuto') : o }))}
                         />
-                      </label>
+                      </div>
                     ))}
                   </div>
                 </div>

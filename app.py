@@ -1552,7 +1552,13 @@ def service_perf_presets(service_key):
     ]
     raw = (SERVICES[service_key].get('default_params') or {}).get('perf_preset')
     if isinstance(raw, str):
-        raw = [] if raw == 'default' else [raw]  # legacy single-select form
+        raw = [raw]  # legacy single-select form ('default' kept as explicit state)
+    # Vendor baseline for THIS loader/vendor pair: what the card shows
+    # pre-selected when the user hasn't picked anything (and what the start
+    # script bakes then — perf_entries resolves the same way).
+    pdef = getattr(loader, 'perf_defaults', {}) or {}
+    _vis_ids = [p['id'] for p in visible]
+    defaults = [i for i in (pdef.get(vendor) or []) if i in _vis_ids]
     # Vendor support matrix for THIS loader — the same MAIN_GPU_SUPPORT table
     # the backend installer cards' VendorChips light up from, so the service
     # card can show the full row (all vendors, compatibility marks) with this
@@ -1569,7 +1575,8 @@ def service_perf_presets(service_key):
     return jsonify({'success': True, 'vendor': vendor, 'vendors': vendors,
                     'vendor_support': vsupport,
                     'presets': visible,
-                    'current': [str(x) for x in (raw or []) if str(x) and str(x) != 'default']})
+                    'defaults': defaults,
+                    'current': [str(x) for x in (raw or []) if str(x)]})
 
 
 @app.route('/api/service/<service_key>/perf-preset', methods=['POST'])
@@ -1594,14 +1601,19 @@ def set_service_perf_preset(service_key):
     else:
         one = str(data.get('preset') or '')
         wanted = [] if one in ('', 'default') else [one]
-    ids = [str(x) for x in wanted if str(x) and str(x) != 'default']
+    ids = [str(x) for x in wanted if str(x)]
+    # 'default' is the explicit engine-only state: no arms, vendor baseline
+    # suppressed. It cannot be mixed with arms (an empty explicit list means
+    # the same baseline as no selection, so clearing stays []).
+    if 'default' in ids and len(ids) > 1:
+        return jsonify({'success': False, 'message': "'default' cannot be combined with other arms"}), 400
     if len(set(ids)) != len(ids):
         return jsonify({'success': False, 'message': 'duplicate presets'}), 400
     vendor = _service_gpu_vendor(service_key)
     # Every arm is selectable on any machine (benchmark everything, everywhere);
     # arms the current card's vendor can't run are skipped at bake time and
     # never appear in the benchmark's resolved-flags stamp.
-    allowed = [p['id'] for p in presets]
+    allowed = [p['id'] for p in presets] + ['default']
     bad = [x for x in ids if x not in allowed]
     if bad:
         return jsonify({'success': False, 'message': f"unknown/inapplicable preset(s): {', '.join(bad)} (allowed: {', '.join(allowed)})"}), 400
@@ -5460,6 +5472,8 @@ def _point_hermes_profile_at_gateway(service_key, service):
         ('model.context_length', '0'),
     ]
     _apply_profile_settings(profile, pdir, settings, env, force=created)
+    if created:
+        _apply_vcc_auto(profile)
     return profile
 
 
@@ -5647,6 +5661,8 @@ def _ensure_cloud_hermes_profile(eid, ep, model_id):
         ('model.context_length', '0'),
     ]
     _apply_profile_settings(profile, pdir, settings, env, force=created)
+    if created:
+        _apply_vcc_auto(profile)
     if eps.get(eid) is not None and (eps[eid].get('hermes_profile') or '') != profile:
         eps[eid]['hermes_profile'] = profile
         _cloud_save(eps)
@@ -5708,12 +5724,24 @@ def cloud_remove():
     eps = _cloud_load()
     if eid not in eps:
         return jsonify({'success': False, 'message': 'endpoint not found'}), 404
+    removed = eps[eid]
     del eps[eid]
     try:
         _cloud_save(eps)
     except OSError as e:
         return jsonify({'success': False, 'message': str(e)}), 500
     _CLOUD_PROBE_CACHE.pop(eid, None)
+    # Mirror card removal: drop the endpoint's bound Hermes chat profile
+    # (it holds the provider API key in .env + chat history). Best-effort —
+    # if the delete fails the profile just becomes an ordinary orphan the
+    # Profiles card can clean up.
+    profile = (removed.get('hermes_profile') or '').strip()
+    if profile:
+        try:
+            subprocess.run(['hermes', 'profile', 'delete', profile, '-y'],
+                           capture_output=True, text=True, timeout=30, env=_hermes_env())
+        except Exception:
+            pass
     return jsonify({'success': True})
 
 
@@ -6490,6 +6518,16 @@ def get_manager_logs():
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
 
+def _median(vals):
+    """Median of a small deque/list - robust to stray calibration samples."""
+    v = sorted(vals)
+    n = len(v)
+    if not n:
+        return None
+    return float(v[n // 2]) if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+
+
+
 def _vllm_metrics_payload(service_key, auth_key=None):
     """Build the vLLM metrics payload (dict) for a running service. Returns (payload, error).
 
@@ -6524,26 +6562,23 @@ def _vllm_metrics_payload(service_key, auth_key=None):
     state = VLLM_STATE.setdefault(service_key, {
         'gen_samples': deque(maxlen=150),
         'prefill_samples': deque(maxlen=150),
-        # (fresh_tokens, ttft_seconds, ts) per poll — feeds the rolling prefill avg
-        'prefill_win': deque(maxlen=500),
+        # Calibration samples for the two prefill rates, appended per
+        # completion. They persist across workload churn and engine
+        # restarts - fresh-prefill and cache-read speed are hardware
+        # facts, not properties of the last 10 minutes.
+        'calib_fresh': deque(maxlen=60),
+        'calib_cache': deque(maxlen=60),
         'prefill_avg_last': None,
         # radiance: cache-hit tokens seen at lookups not yet matched by a
         # completion (see the pending_cached logic below)
         'pending_cached': 0.0,
-        # baseline counters for restart detection (see the pf_base logic
-        # below)
+        # baseline counters for restart detection + the cumulative
+        # prefill mass (see the prefill_avg logic below)
         'pf_base': None,
-        # calibrated prefill rates (fresh tok/s, cache-read tok/s) — see
-        # the prefill_avg logic below
+        # calibrated prefill rates (fresh tok/s, cache-read tok/s)
         'r_fresh': None,
         'r_cache': None,
     })
-    state.setdefault('prefill_win', deque(maxlen=500))
-    state.setdefault('prefill_avg_last', None)
-    state.setdefault('pending_cached', 0.0)
-    state.setdefault('pf_base', None)
-    state.setdefault('r_fresh', None)
-    state.setdefault('r_cache', None)
 
     # Live rates from consecutive polls + rolling windows for hi/lo
     now = time.time()
@@ -6576,68 +6611,69 @@ def _vllm_metrics_payload(service_key, auth_key=None):
         live_prefill = max(0.0, fresh_delta / dt)
         if p_delta > 0:
             state['pending_cached'] = max(0.0, pending - p_delta)
-            # Per-completion sample: this request's OWN fresh tokens
-            # (pending_cached already defers its cache lookup until the
-            # completion lands), its OWN cached portion, and its OWN TTFT.
+            # Per-completion calibration input: this completion window's
+            # fresh tokens, its matched cached portion and summed TTFT
+            # (pending_cached already defers radiance's cache lookup
+            # until the completion lands). Medians downstream keep a
+            # strayed mixed sample (two completions landing in one poll
+            # interval) from poisoning the calibration.
             if fresh_delta > 0 and ttft_delta >= 0:
-                state['prefill_win'].append(
-                    (fresh_delta, min(pending, p_delta), ttft_delta, now))
-    while state['prefill_win'] and state['prefill_win'][0][3] < now - 600:
-        state['prefill_win'].popleft()
-    # Prefill speed = how fast NON-CACHED prompt tokens get prefilled —
+                f, c, s = fresh_delta, min(pending, p_delta), ttft_delta
+                if f + c >= 100 and s > 0.05:
+                    if c / (f + c) < 0.05:
+                        state['calib_fresh'].append((f + c) / s)
+                    elif (c / (f + c) > 0.6 and state['r_fresh']
+                          and s - f / state['r_fresh'] > 0.05):
+                        state['calib_cache'].append(c / (s - f / state['r_fresh']))
+    if state['calib_fresh']:
+        state['r_fresh'] = _median(state['calib_fresh'])
+    if state['calib_cache']:
+        state['r_cache'] = _median(state['calib_cache'])
+    r_cache = state['r_cache']
+    # Prefill speed = how fast NON-CACHED prompt tokens get prefilled -
     # the machine's real prefill throughput. A naive fresh/TTFT average
     # collapses to a few hundred tok/s on cache-heavy multi-turn traffic
-    # (the user's 4000 → 500): each turn's TTFT is mostly the time to
+    # (the user's 4000 -> 500): each turn's TTFT is mostly the time to
     # READ its ~100K cached prefix, which yields zero fresh tokens. So
-    # calibrate two rates from the window and subtract the cache-read
-    # time out of each sample's TTFT:
-    #   r_fresh — from nearly-FRESH requests (cache < 5% of prompt):
-    #             prompt/TTFT is the fresh speed, almost uncontaminated.
-    #   r_cache — from CACHED-heavy requests (cache > 60%), solved with
-    #             r_fresh: TTFT ≈ F/r_fresh + C/r_cache.
-    # Average = ΣF / Σ(TTFT − C/r_cache) over the last 10 minutes.
-    # Guards: a correction is only applied when it consumes <90% of the
-    # sample's TTFT (else the estimates drifted → uncorrected, which is
-    # the safe low side). Idle adds no samples, so the average holds its
-    # last value instead of falling to 0.
-    r_fresh = None
-    rfs = [(f + c) / s for f, c, s, _t in state['prefill_win']
-           if f + c >= 100 and s > 0.05 and c / (f + c) < 0.05]
-    if rfs:
-        r_fresh = sum(rfs) / len(rfs)
-    r_cache = None
-    if r_fresh is not None:
-        rcs = [c / (s - f / r_fresh) for f, c, s, _t in state['prefill_win']
-               if f + c >= 100 and c / (f + c) > 0.6
-               and s - f / r_fresh > 0.05]
-        if rcs:
-            r_cache = sum(rcs) / len(rcs)
-    state['r_fresh'] = r_fresh
-    state['r_cache'] = r_cache
-    win_f = 0.0
-    win_t = 0.0
-    for f, c, s, _t in state['prefill_win']:
-        pure = s
-        if r_cache is not None and c > 0 and s - c / r_cache > 0.05 \
-                and c / r_cache < 0.9 * s:
-            pure = s - c / r_cache
-        win_f += f
-        win_t += max(0.05, pure)
-    if win_f >= 3000 and win_t >= 3:
-        state['prefill_avg_last'] = win_f / win_t
-    prefill_avg = state.get('prefill_avg_last')
+    # calibrate two rates (r_fresh from nearly-fresh requests where
+    # prompt/TTFT is almost pure fresh speed; r_cache solved from
+    # cache-heavy ones via TTFT ~= F/r_fresh + C/r_cache) and subtract
+    # the cache-read time out of the TTFT mass:
+    #     prefill_avg = F_cum / (TTFT_cum - C_cum / r_cache)
+    # over ALL counters since engine start (pf_base). The mass only
+    # grows, so the average converges. It used to be a 10-minute rolling
+    # window whose calibration was rebuilt from whatever requests that
+    # window happened to hold: at 96% cache hits a nearly-fresh request
+    # is rare, so whenever the last one aged out the correction silently
+    # switched OFF and the card dropped to ~800; when a new one landed
+    # it jumped back to ~1800 (the user's 1800 -> 1000 -> 800 -> 1500).
+    # Guards: the correction applies only when it consumes <90% of the
+    # TTFT mass (else calibration drifted -> uncorrected, the safe low
+    # side); radiance's lookup-vs-completion offset can transiently push
+    # cached mass above prompt mass, so clamp. Idle traffic just holds
+    # the last value instead of decaying it.
     base = state.get('pf_base')
     if base is None:
-        state['pf_base'] = {'prompt': prompt, 'cached': cached, 'ttft': ttft_sum_now}
+        state['pf_base'] = base = {'prompt': prompt, 'cached': cached,
+                                   'ttft': ttft_sum_now}
     elif (prompt < base['prompt'] or cached < base['cached']
           or ttft_sum_now < base['ttft']):
         # A counter went backwards: the engine restarted and reset its
-        # histograms — drop the old window and flush the pending buffer
-        # (old lookups can never pair with a new engine's completions).
-        # r_fresh/r_cache are hardware-level facts and survive.
-        state['pf_base'] = {'prompt': prompt, 'cached': cached, 'ttft': ttft_sum_now}
-        state['prefill_win'].clear()
+        # histograms - rebase the cumulative mass and flush the pending
+        # buffer (old lookups can never pair with a new engine's
+        # completions). The calibrations survive: same hardware.
+        state['pf_base'] = base = {'prompt': prompt, 'cached': cached,
+                                   'ttft': ttft_sum_now}
         state['pending_cached'] = 0.0
+    f_cum = max(0.0, (prompt - base['prompt']) - (cached - base['cached']))
+    c_cum = max(0.0, cached - base['cached'])
+    s_cum = max(0.0, ttft_sum_now - base['ttft'])
+    pure = s_cum
+    if r_cache and c_cum > 0 and c_cum / r_cache < 0.9 * s_cum:
+        pure = s_cum - c_cum / r_cache
+    if f_cum >= 3000 and pure >= 3:
+        state['prefill_avg_last'] = f_cum / pure
+    prefill_avg = state.get('prefill_avg_last')
     # Radiance batch-updates its token counters at request completion, so the
     # counter-delta rates above read 0 mid-generation, then spike to thousands
     # of tok/s right after each request ends (and fresh_prompt deltas can go
@@ -6689,8 +6725,6 @@ def _vllm_metrics_payload(service_key, auth_key=None):
 
     # TTFT (prefill speed): avg + histogram min/max
     ttft_avg = ttft.get('sum', 0) / ttft['count'] if ttft.get('count') else None
-    # prefill_avg is the cumulative engine-counter ratio once it has enough
-    # mass (stable), falling back to the rolling poll window while sparse.
     ttft_min, ttft_max = None, None
     b = sorted(buckets.get('vllm:time_to_first_token_seconds', []))
     total = ttft.get('count', 0)
@@ -7283,11 +7317,29 @@ def _strata_metrics(service_key, service):
     st = STRATA_STATE.setdefault(service_key, {
         'seen': set(),
         'sum_out': 0.0, 'sum_decode': 0.0,
-        'sum_prompt': 0.0, 'sum_cached': 0.0,
-        'prefill_win': deque(maxlen=500), 'ttfts': deque(maxlen=2000),
+        'sum_prompt': 0.0, 'sum_cached': 0.0, 'sum_ttft': 0.0,
+        'ttfts': deque(maxlen=2000),
+        'calib_fresh': deque(maxlen=60), 'calib_cache': deque(maxlen=60),
         'gen_samples': deque(maxlen=150), 'prefill_samples': deque(maxlen=150),
         'prefill_avg_last': None,
+        'r_fresh': None, 'r_cache': None, 'model_last': None,
     })
+    if model:
+        if st['model_last'] is None:
+            st['model_last'] = model
+        elif model != st['model_last']:
+            # Model (re)loaded into the service: prefill/decode rates
+            # change with it - restart the cumulative mass and
+            # calibrations instead of blending two models' speeds.
+            st['model_last'] = model
+            st['seen'] = set()
+            st['sum_out'] = st['sum_decode'] = 0.0
+            st['sum_prompt'] = st['sum_cached'] = st['sum_ttft'] = 0.0
+            for _dq in ('ttfts', 'calib_fresh', 'calib_cache',
+                        'gen_samples', 'prefill_samples'):
+                st[_dq].clear()
+            st['prefill_avg_last'] = None
+            st['r_fresh'] = st['r_cache'] = None
 
     now = time.time()
     for r in s.get('recent') or []:
@@ -7304,32 +7356,34 @@ def _strata_metrics(service_key, service):
         ttft = r.get('first_engine_token_s')
         if ttft is not None and pr > 0:
             st['ttfts'].append(ttft)
-            st['prefill_win'].append((max(0, pr - ca), ca, ttft, now))
-    while st['prefill_win'] and st['prefill_win'][0][3] < now - 600:
-        st['prefill_win'].popleft()
-    # Cache-corrected prefill speed — derivation in _vllm_metrics_payload:
-    # r_fresh from nearly-fresh requests, r_cache solved from cache-heavy
-    # ones, then ΣF / Σ(TTFT − C/r_cache) over the last 10 minutes.
-    r_fresh = r_cache = None
-    rfs = [(f + c) / t for f, c, t, _x in st['prefill_win']
-           if f + c >= 100 and t > 0.05 and c / (f + c) < 0.05]
-    if rfs:
-        r_fresh = sum(rfs) / len(rfs)
-    if r_fresh is not None:
-        rcs = [c / (t - f / r_fresh) for f, c, t, _x in st['prefill_win']
-               if f + c >= 100 and c / (f + c) > 0.6 and t - f / r_fresh > 0.05]
-        if rcs:
-            r_cache = sum(rcs) / len(rcs)
-    win_f = win_t = 0.0
-    for f, c, t, _x in st['prefill_win']:
-        pure = t
-        if r_cache is not None and c > 0 and t - c / r_cache > 0.05 \
-                and c / r_cache < 0.9 * t:
-            pure = t - c / r_cache
-        win_f += f
-        win_t += max(0.05, pure)
-    if win_f >= 3000 and win_t >= 3:
-        st['prefill_avg_last'] = win_f / win_t
+            st['sum_ttft'] += ttft
+            # Per-request calibration - exact request-level numbers here,
+            # no poll-delta mixing. Filters/derivation: see
+            # _vllm_metrics_payload.
+            f = max(0, pr - ca)
+            if pr >= 100 and ttft > 0.05:
+                if ca / pr < 0.05:
+                    st['calib_fresh'].append(pr / ttft)
+                elif (ca / pr > 0.6 and st['r_fresh']
+                      and ttft - f / st['r_fresh'] > 0.05):
+                    st['calib_cache'].append(ca / (ttft - f / st['r_fresh']))
+    if st['calib_fresh']:
+        st['r_fresh'] = _median(st['calib_fresh'])
+    if st['calib_cache']:
+        st['r_cache'] = _median(st['calib_cache'])
+    # Cache-corrected prefill speed over ALL completions caught since
+    # the service came under observation (the mass only grows; the old
+    # 10-minute rolling window churned the calibration away and made the
+    # card oscillate). Derivation in _vllm_metrics_payload.
+    r_cache = st['r_cache']
+    f_cum = st['sum_prompt'] - st['sum_cached']
+    s_cum = st['sum_ttft']
+    pure = s_cum
+    if r_cache and st['sum_cached'] > 0 \
+            and st['sum_cached'] / r_cache < 0.9 * s_cum:
+        pure = s_cum - st['sum_cached'] / r_cache
+    if f_cum >= 3000 and pure >= 3:
+        st['prefill_avg_last'] = f_cum / pure
 
     rates = s.get('rates') or {}
     live = rates.get('answer_tok_s')
@@ -7537,6 +7591,42 @@ def _service_profile_map():
     return out
 
 
+def _live_profile_names():
+    """Hermes profiles owned by something live: service cards AND cloud
+    endpoints (cloud Chat profiles are claimed in cloud.json, not SERVICES —
+    reading only SERVICES made them look orphaned after every chat)."""
+    live = set()
+    for k, s in list(SERVICES.items()):
+        try:
+            p = _hermes_profile_for_service(k, s)
+        except Exception:
+            p = ''
+        if p:
+            live.add(p)
+    for ep in _cloud_load().values():
+        p = (ep.get('hermes_profile') or '').strip()
+        if p:
+            live.add(p)
+    return live
+
+
+def _apply_vcc_auto(profile):
+    """VCC auto-apply policy (Hermes Profiles card): when on, a freshly
+    created profile gets the VCC plugin (local copy from an installed
+    profile — no network) and context.engine=vcc before its first chat.
+    Only NEW profiles are touched: an existing profile's engine — possibly
+    chosen per-profile with /vcc — is never overridden. Best-effort: a chat
+    must never fail because a compaction policy could not be applied."""
+    try:
+        from loaders.base import load_platform_config
+        if (load_platform_config().get('vcc_auto_engine') or '') != 'vcc':
+            return
+        installer.copy_vcc_plugin(profile)
+        installer.set_vcc_engine('vcc', profile)
+    except Exception:
+        pass
+
+
 def _ensure_hermes_profile(service_key, service):
     """Create + configure a Hermes profile for a paiton/vllm/lmstudio service on
     first use, so the chat button can open a Hermes chat bound to this service's
@@ -7581,6 +7671,8 @@ def _ensure_hermes_profile(service_key, service):
         ('model.context_length', ctx_val),
     ]
     _apply_profile_settings(profile, pdir, settings, env, force=created)
+    if created:
+        _apply_vcc_auto(profile)
     return profile
 
 
@@ -7657,6 +7749,8 @@ def _ensure_strata_hermes_profile(service_key, service):
         ('model.context_length', '0'),
     ]
     _apply_profile_settings(profile, pdir, settings, env, force=created)
+    if created:
+        _apply_vcc_auto(profile)
     return profile
 
 
@@ -12752,28 +12846,73 @@ def hermes_profiles():
     removed cards / pre-reinstall installs (a fresh install wipes the
     service list but never the profiles)."""
     with installer.JOBS_LOCK:
-        jkey = (len(installer.JOBS), len(SERVICES),
+        jkey = (len(installer.JOBS), len(SERVICES), len(_cloud_load()),
                 max((j.get('finished_at') or '' for j in installer.JOBS.values()), default=''))
     now = time.time()
     c = _HPROF_CACHE
     if c['key'] == jkey and c['data'] is not None and now - c['ts'] < _HPROF_TTL:
         return jsonify(c['data'])
-    live = set()
-    for k, s in list(SERVICES.items()):
-        try:
-            p = _hermes_profile_for_service(k, s)
-        except Exception:
-            p = ''
-        if p:
-            live.add(p)
+    live = _live_profile_names()
     profiles = installer.detect_orphan_profiles(live)
+    # Compaction engine per profile (vcc | compressor) for the VCC control.
+    vcc_state = {p['id']: (p.get('engine') or 'compressor')
+                 for p in installer.detect_vcc_profiles()}
+    for p in profiles:
+        p['engine'] = vcc_state.get(p['id'], 'compressor')
+    from loaders.base import load_platform_config
     data = {
         'profiles': profiles,
         'live_count': sum(1 for p in profiles if p['live']),
         'orphan_count': sum(1 for p in profiles if not p['live']),
+        'vcc': {'policy': str(load_platform_config().get('vcc_auto_engine') or ''),
+                'on': sum(1 for p in profiles if p['live'] and p['engine'] == 'vcc')},
     }
     c['key'], c['ts'], c['data'] = jkey, now, data
     return jsonify(data)
+
+
+@app.route('/api/hermes/profiles/vcc', methods=['POST'])
+def hermes_profiles_vcc():
+    """Force the compaction engine across every Hermes profile that a live
+    service or cloud endpoint owns ('default' included), and set the
+    auto-apply policy for profiles created later. VCC installs by copying
+    the plugin from a profile that already has it — zero network — so
+    installing it once anywhere makes it available everywhere. Switching
+    back to 'compressor' restores stock compaction without uninstalling."""
+    body = request.get_json(silent=True) or {}
+    engine = body.get('engine')
+    if engine not in ('vcc', 'compressor'):
+        return jsonify({'success': False,
+                        'message': "engine must be 'vcc' or 'compressor'"}), 400
+    results = {}
+    for pid in ['default'] + sorted(_live_profile_names()):
+        ok, note = True, ''
+        if engine == 'vcc':
+            ok, note = installer.copy_vcc_plugin(pid)
+        if ok:
+            e, err = installer.set_vcc_engine(engine, pid)
+            ok, note = (e is not None), (err or note)
+        results[pid] = {'ok': ok, 'note': note}
+    # Persist the policy for profiles created later (vcc -> auto on,
+    # compressor -> auto off), same write-back pattern as the config editors.
+    from loaders.base import PLATFORM_CONFIG_FILE
+    try:
+        try:
+            with open(PLATFORM_CONFIG_FILE) as f:
+                pcfg = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            pcfg = {}
+        pcfg['vcc_auto_engine'] = engine if engine == 'vcc' else ''
+        tmp = PLATFORM_CONFIG_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(pcfg, f, indent=4)
+        os.replace(tmp, PLATFORM_CONFIG_FILE)
+    except OSError:
+        pass
+    _HPROF_CACHE['key'] = None  # the next card open re-scans
+    n_ok = sum(1 for r in results.values() if r['ok'])
+    return jsonify({'success': True, 'engine': engine,
+                    'updated': n_ok, 'total': len(results), 'results': results})
 
 
 @app.route('/api/hermes/profiles/remove', methods=['POST'])

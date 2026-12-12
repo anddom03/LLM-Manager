@@ -63,6 +63,7 @@ export const VENDOR_CHIP: Record<string, { label: string; on: string; off: strin
 // (ROCm 6.4, CUDA 12.8, Vulkan…). active comes from install artifacts —
 // torch wheel tag, CMake flags, bundled runtime dirs, binary names.
 export function VendorChips({ gpus, active }: VendorState) {
+  const { t } = useLang();
   if (!gpus || !Object.keys(gpus).length) return null;
   const order = ['nvidia', 'amd', 'intel', 'cpu'] as const;
   return (
@@ -77,6 +78,7 @@ export function VendorChips({ gpus, active }: VendorState) {
           return (
             <span
               key={k}
+              title={`${v.label}: ${lvl === 'yes' ? t('vendorChipYes') : lvl === 'partial' ? t('vendorChipPartial') : t('vendorChipNone')}`}
               className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${isActive ? v.on : v.off} ${dim ? 'opacity-40' : ''}`}
             >
               {v.label} {lvl === 'yes' ? '✓' : lvl === 'partial' ? '◐' : '✗'}
@@ -234,6 +236,7 @@ const CONFIG_KEYS = new Set(['hermesProfiles', 'modelmap']);
 interface HpProfile {
   id: string;
   live: boolean;
+  engine?: string;
   size: number;
   sessions: number;
 }
@@ -242,6 +245,7 @@ interface HpStatus {
   profiles: HpProfile[];
   live_count: number;
   orphan_count: number;
+  vcc?: { policy: string; on: number };
 }
 
 function fmtHpSize(bytes: number): string {
@@ -830,6 +834,7 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
   const [hpChecking, setHpChecking] = useState(false);
   const [hpRemoving, setHpRemoving] = useState('');
   const [hpConfirm, setHpConfirm] = useState(false);
+  const [vccAllBusy, setVccAllBusy] = useState(false);
   // "Connect to a model" for the model tools (codex/aider): the manager's
   // services (for the select), the selected service, and which tool is
   // being connected right now.
@@ -1308,6 +1313,31 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
     }
     if (failed > 0) toast.error(`${failed}/${orphans.length} failed`);
   }, [hpConfirm, hpData, removeHermesProfile]);
+
+  // VCC policy across every live profile ('default' included): the plugin is
+  // copied from an installed profile (local, no network) and context.engine
+  // set on each; the same choice is stored as the auto-apply policy for
+  // profiles created later. Reversible — switching back to stock compaction
+  // leaves the plugin installed.
+  const applyVccAll = useCallback(async () => {
+    const engine = hpData?.vcc?.policy === 'vcc' ? 'compressor' : 'vcc';
+    setVccAllBusy(true);
+    try {
+      const res = await fetch(getApiUrl('/api/hermes/profiles/vcc'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine }),
+      });
+      const d: { success: boolean; updated?: number; total?: number; message?: string } = await res.json();
+      if (!d.success) toast.error(d.message || 'vcc failed');
+      else toast[(d.updated ?? 0) < (d.total ?? 0) ? 'error' : 'success'](t('inst.hpVccDone', { ok: d.updated ?? 0, n: d.total ?? 0 }));
+    } catch (e: any) {
+      toast.error(t('inst.startFailed', { msg: e?.message || String(e) }));
+    } finally {
+      setVccAllBusy(false);
+      checkProfiles();
+    }
+  }, [hpData, checkProfiles, t]);
 
   const startUninstall = useCallback(
     async (kind: 'vllm' | 'hermes' | 'comfyui' | 'lmstudio' | 'guidellm' | 'intel' | 'openviking' | 'strata' | 'radiance' | 'qwen' | 'codex' | 'aider' | 'llamacpp' | 'ollama' | 'opencode' | 'openclaw' | 'openhands' | 'searxng') => {
@@ -3652,6 +3682,28 @@ export function InstallerSection({ activeServiceKey = '', orderLeft = [], onMove
                 </Button>
               )}
             </div>
+
+            {hpData && hpData.vcc && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={applyVccAll}
+                  disabled={vccAllBusy}
+                  variant={hpData.vcc.policy === 'vcc' ? 'outline' : 'secondary'}
+                  className="h-6 gap-1 px-2 text-[11px]"
+                >
+                  <RefreshCw className={`h-3 w-3 ${vccAllBusy ? 'animate-spin' : ''}`} />
+                  {hpData.vcc.policy === 'vcc' ? t('inst.hpVccAllOff') : t('inst.hpVccAll')}
+                </Button>
+                <span className="text-[11px] text-muted-foreground">
+                  {t('inst.hpVccState', {
+                    on: hpData.vcc.on,
+                    total: hpData.live_count,
+                    auto: hpData.vcc.policy === 'vcc' ? t('inst.hpVccYes') : t('inst.hpVccNo'),
+                  })}
+                </span>
+              </div>
+            )}
 
             {hpData && hpData.profiles.length > 0 && (
               <p className="mt-3 text-xs text-muted-foreground">

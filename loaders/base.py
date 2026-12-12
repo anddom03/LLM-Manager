@@ -24,6 +24,9 @@ DEFAULT_PLATFORM_CONFIG = {
     "hf_cache": "~/.cache/huggingface",
     # Directories to scan for GGUF files (llama.cpp)
     "gguf_dirs": ["~/models/gguf"],
+    # Auto-apply Hermes VCC to every Hermes profile created later
+    # ('vcc' = on, '' = stock compaction). Set by the Hermes Profiles card.
+    "vcc_auto_engine": "",
     # Extra model dirs to scan (any loader)
     "extra_model_dirs": [],
     # Dirs scanned for the Model Map only — model homes the manager doesn't
@@ -154,6 +157,16 @@ def gguf_scan_roots(cfg=None):
     roots = [expand(b) for b in cfg.get('gguf_dirs', []) + cfg.get('extra_model_dirs', [])]
     roots += [d['path'] for d in model_scan_drive_roots(cfg)]
     return roots
+
+
+def gguf_sidecar(name):
+    """True for GGUFs that accompany a real model instead of being one:
+    mmproj-* vision projectors and mtp-* MTP/spec-decode heads. build_service
+    auto-detects these as siblings (Picture reading / Draft layer controls);
+    starting a server ON one is always broken, so pickers hide them. The
+    Model Map inventory scan deliberately does NOT use this."""
+    n = (name or '').lower()
+    return 'mmproj' in n or n.startswith('mtp-') or '.mtp-' in n
 
 
 def _run(cmd, timeout=10):
@@ -349,7 +362,7 @@ def scan_gguf_dirs(cfg=None):
         for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
             dirnames[:] = [d for d in dirnames if d.lower() not in MODEL_MAP_SKIP_DIRS]
             for name in filenames:
-                if name.lower().endswith('.gguf'):
+                if name.lower().endswith('.gguf') and not gguf_sidecar(name):
                     found.append(os.path.join(dirpath, name))
         for f in sorted(found):
             try:
@@ -538,8 +551,8 @@ def scan_all_model_dirs(cfg=None):
                 size = os.path.getsize(f)
             except OSError:
                 continue
-            # Skip multimodal projector files (mmproj-*)
-            if f.startswith('mmproj') or os.path.basename(f).startswith('mmproj'):
+            # Skip vision projectors + MTP heads (prefix AND suffix namings)
+            if gguf_sidecar(os.path.basename(f)):
                 continue
             name = os.path.basename(f)
             _add({
@@ -652,21 +665,42 @@ class Loader:
     def perf_selection(self, params):
         """Normalized, ordered list of selected perf arm ids. Accepts the
         legacy single-string form ('fa-on') and the multi-select list
-        (['fa-on', 'mmq-kernels']) — list order IS load order. 'default' /
-        empty means no extra arms."""
+        (['fa-on', 'mmq-kernels']) — list order IS load order.
+
+        Tri-state:
+          None (key absent or empty list) -> vendor baseline: the loader's
+            perf_defaults for the service's vendor are applied at bake time.
+          ['default']                     -> explicit engine-only: no arms,
+            baseline suppressed (the pure-engine benchmark arm).
+          [ids...]                        -> exactly those arms.
+        """
         raw = (params or {}).get('perf_preset')
-        if raw is None:
-            return []
+        if raw is None or raw == []:
+            return None
         if isinstance(raw, str):
             raw = [raw]
         return [str(x) for x in raw if str(x) and str(x) != 'default']
 
+    # Per-vendor curated baseline applied when the card has no explicit
+    # selection. Loaders override; keep it to safe, note-backed picks —
+    # everything opinionated stays opt-in.
+    perf_defaults: dict = {}
+
+    def perf_default_ids(self, vendor):
+        """Baseline ids for a vendor (already vendor-applicable by build)."""
+        return [str(x) for x in (self.perf_defaults.get(vendor) or [])]
+
     def perf_entries(self, params, vendor):
         """Resolve the selection in load order -> (entries, ids). Arms whose
-        'vendors' excludes the service's card vendor are skipped."""
+        'vendors' excludes the service's card vendor are skipped. No explicit
+        selection (None) resolves to the vendor baseline, so what the card
+        shows as pre-selected is exactly what the start script bakes."""
         by_id = {p.get('id'): p for p in self.perf_presets}
         entries, ids = [], []
-        for pid in self.perf_selection(params):
+        sel = self.perf_selection(params)
+        if sel is None:
+            sel = self.perf_default_ids(vendor)
+        for pid in sel:
             p = by_id.get(pid)
             if not p or (p.get('vendors') and vendor not in p['vendors']):
                 continue

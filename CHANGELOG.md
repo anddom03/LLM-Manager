@@ -2,6 +2,213 @@
 
 Notable changes to LLM-Manager. Newest first.
 
+# [0.5.471] - 2026-12-11
+
+- **Benchmark Center target picker: running models get a green dot, stopped ones a
+  muted dot** (in both the dropdown list and the trigger), and with no saved pick
+  it now auto-selects the first *running* target instead of the first listed one.
+
+# [0.5.470] - 2026-12-11
+
+- **Fixed: dropdown pickers in the Benchmark Center, Basalt tuning and the Strata
+  card options never collapsed** — picking an option or clicking away re-opened
+  them instantly. They were wrapped in `<label>` elements, and a `<button>` is a
+  labelable control: every click inside a label is re-forwarded to its control,
+  so closing was immediately followed by a phantom trigger click. The wrappers are
+  now plain divs, and CustomSelect itself stop-propagates trigger/option/scrim
+  clicks so a future label wrap can't reintroduce the loop.
+
+# [0.5.469] - 2026-12-11
+
+- **Fixed: Benchmark Center and Basalt tuning dropdowns are now the themed
+  CustomSelect everywhere** — the native `<select>` lists they shipped with render
+  as a small browser-painted box (white-on-dark) with the model text crammed
+  inside. Target, preset, profile (Auto-Tuning + Recommendations), history
+  status/sort pickers and the Basalt option/bench pickers all use the same
+  themed popover pickers as the rest of the Manager; the custom-preset quality-
+  suite multi-select became themed toggle chips (native multi-select lists are
+  the same problem, with no keyboard affordance).
+
+# [0.5.468] - 2026-12-11
+
+- **Merged PRs #8–#11 from anddom03** (Windows/Blackwell line): Basalt packs become
+  normal service cards (`loaders/basalt.py`, port 8086, per-card config — and
+  `.basalt` joins the media downloader's file extensions, which had a pack deleted
+  after a full 34 GB download); Basalt install/start/stop/per-model tuning + bench on
+  Windows (`basalt_tools.py`, `basalt-tuning.tsx`, ps1 installers); and media model
+  downloads now print GB/%/speed/ETA every 5 s into the job log instead of looking
+  frozen for whole multi-GB pulls.
+
+### Added — Benchmark & Auto-Tuning Center
+- **Benchmark Center button in the header.** It opens a ten-tab centre: Overview,
+  Performance, Long Context, Multi-Agent, Coding & Quality, Memory & Stability,
+  Auto-Tuning, Recommendations, Comparison and History. The new `benchcenter/` package
+  and the blueprint at `/api/benchcenter/*` implement it. Details are in
+  `docs/benchmark-center.md`.
+- **Presets.** Quick, Standard, Deep and Custom, with a test count and time estimate
+  shown before the run.
+- **What is measured.** Prefill and decode are measured separately, from llama.cpp
+  engine timings when available and otherwise estimated by the client, with the source
+  recorded. Long-context tests use real populated prompts with needles and a final
+  instruction. The suite also covers prefix-cache gain, concurrent agents with
+  fairness, and versioned coding/tool/structured-output quality tests. Generated code
+  runs only in a sandbox (AST whitelist, isolated subprocess, timeout).
+- **Safety limits.** Tests stop on low free RAM or VRAM, swap growth, GPU temperature,
+  or a time cap. Every failure gets one of twelve failure classes.
+- **Auto-tuning.** A staged search (baseline → one parameter at a time → pairwise
+  combinations → finalists → confirmation) that runs only after you allow controlled
+  restarts. Only flags confirmed by the installed engine's `--help` are tuned. The
+  original settings are restored at the end or when you cancel.
+- **Recommendations.** Nine workload profiles with hard constraints, normalized scores,
+  a Pareto front, confidence, trade-offs and a list of what was not measured.
+- **Apply.** Preview, then *settings only*, *apply & restart* or *apply & validate*
+  (with automatic rollback when validation fails). Every apply is recorded in an apply
+  history, and any entry can be restored from it.
+- **History and export.** History with search, favourites, tags, compare and JSON
+  export with secrets removed. Earlier GuideLLM and basalt-bench results are listed
+  read-only.
+- **Reconnect and cancel.** Runs survive a closed browser, and the UI reattaches to
+  live progress.
+- **Tests.** `tests/test_benchcenter_core.py` and
+  `tests/test_benchcenter_integration.py` run against a mock engine
+  (`tests/bench_mock.py`). They start no real engine and download nothing.
+
+# [0.5.467] - 2026-12-11
+
+- **New: VCC on all profiles — one toggle, plus an install-time policy for new
+  cards.** The Hermes Profiles card (installer section) now has a "VCC on all
+  profiles" switch backed by `/api/hermes/profiles/vcc`: it sets
+  `context.engine=vcc` on every live service/cloud profile in one pass (the VCC
+  plugin itself is copied locally from an already-installed profile — no
+  network), flips back to the built-in `compressor` on a second click, and
+  reports per-profile failures honestly. When the policy is on it is stored in
+  `platform.json` (`vcc_auto_engine`), and profiles created afterwards —
+  service cards, cloud chat profiles — are seeded with VCC automatically at
+  creation. Round-trip verified live: 5/6 profiles on, off, on again.
+- **Getting Started popout brought up to the current feature surface:** the
+  backend cheat sheet gained the two missing GGUF runners (llama.cpp, Ollama),
+  step 1 mentions the new VCC-on-all toggle, step 6 names the other chat
+  harnesses, and the tour gained Cloud Models, Tuning (Flags/Options arms +
+  Defaults) and Web search (SearXNG) bullets; housekeeping now covers Settings
+  / Update All / Backup & Restore / Unload all, and the language count is ten.
+- **Fixed: `config/keys/` was not gitignored** — the unified per-card API keys
+  directory (0.5.448) sat untracked inside the repo checkout where a
+  `git add -A` could leak it. Now ignored.
+
+# [0.5.466] - 2026-12-12
+
+- **Fixed: cloud-endpoint chat profiles are no longer flagged as orphans, and
+  removing a cloud endpoint now removes its Hermes profile.** Cloud cards live
+  in cloud.json, not the service registry, so the orphan scan's live set
+  (built from service cards only) could never claim the `cloud-<name>` profile
+  a cloud card's Chat button creates — it read as an orphan the moment the
+  first chat ran, inviting deletion of a live chat's history. The scan now also
+  claims every endpoint's bound `hermes_profile` (endpoint count added to the
+  scan cache key). Symmetrically, `/api/cloud/remove` mirrors card removal and
+  deletes the bound profile, which held the provider API key in its .env plus
+  all chat history — previously it leaked as a real orphan. Verified E2E:
+  throwaway endpoint + profile reads live, removal purges the profile dir,
+  orphan count returns to 0, existing endpoints untouched.
+
+# [0.5.465] - 2026-12-12
+
+- **Fixed: Add-service GGUF pickers no longer offer sidecar files as models.**
+  `mmproj-*` vision projectors and `mtp-*` MTP/spec-decode heads (including
+  suffix namings like `ZonUI-3B.mmproj-Q8_0.gguf` the old lmstudio-dir check
+  missed) appeared alongside real models in the llama.cpp and LM Studio
+  pickers; starting a server ON one is always broken. A shared
+  `gguf_sidecar()` filter now hides them from every picker scan — the
+  loaders' sibling auto-detection (Picture reading / Draft layer) and the
+  Model Map inventory are untouched and still see them. Verified live:
+  `/api/models` GGUF sources are sidecar-free, map inventory intact,
+  `scripts/bake_arms_test.py` (perf-arm bake suite, now committed) green.
+
+# [0.5.464] - 2026-12-11
+
+- **Added: Flags/Options now show each vendor's default set pre-selected, ordered
+  first, with a Defaults reset button.** With no selection made, a card shows the
+  curated per-vendor baseline pre-selected (tagged `dflt`) and the start script
+  bakes exactly that — the display and the bake are the same resolution, so what
+  you see is what runs. The first toggle materializes the shown set; toggling
+  back to the baseline collapses to implicit mode, so "everything back to normal"
+  is one click — and the new Defaults button resets from anywhere. A new explicit
+  engine-only row suppresses the baseline entirely (pure-engine benchmark state);
+  'default' can no longer be combined with other arms (API rejects with 400).
+  Verified end-to-end: unset bakes the vendor baseline (llama `--flash-attn on`,
+  Ollama flash-attn env, vLLM `--watermark`), engine-only suppresses it, explicit
+  picks stay exact, vendor-gated arms never leak; live perf-presets API exposes
+  `defaults` and existing per-card selections are preserved.
+
+# [0.5.463] - 2026-12-11
+
+- **Fixed/Added: every Flags/Options arm re-verified against the installed
+  engines; dead arm removed, five new arms added, vendor chips got hover
+  text.** Audit method: vLLM arms checked against the actual venv's
+  arg_utils/envs tables, llama.cpp arms against the local build's --help and
+  ggml-cuda source, Ollama arms against the 0.40.22 binary's strings, LM
+  Studio keys against the llmster binary and real per-model config files,
+  Strata SET keys against the container's entrypoint/setup source.
+  Ollama's multiuser-kv arm was dead (OLLAMA_MULTIUSER_CACHE no longer
+  exists in the binary) and is gone. New verified arms: Ollama "iGPU
+  support" (OLLAMA_IGPU_ENABLE, AMD/Intel), llama.cpp "Kernel PDL off"
+  (GGML_CUDA_PDL, NVIDIA), vLLM "Arc W4A16 matmul"
+  (VLLM_XPU_INC_WNA16_BACKEND, Intel) and "KV cache NVFP4" (NVIDIA),
+  LM Studio "Unified KV cache on" (llm.load.useUnifiedKvCache). Strata's
+  Intel vendor chip went partial -> yes (the engine takes --backend intel
+  and ships a SYCL image family). Every vendor chip — installer cards and
+  the per-service Flags/Options strip — now explains ✓/◐/✗ on hover in all
+  ten languages. Baking and vendor gating proven by building real start
+  scripts: on this AMD host the NVIDIA/Intel-only arms are correctly
+  skipped and the selected envs/args land exactly.
+
+# [0.5.462] - 2026-12-11
+
+- **Fixed: Throughput card "Avg prefill" oscillated (1800 -> 1000 -> 800 ->
+  1500).** The average was a 10-minute rolling window of fresh-tokens/TTFT
+  whose cache-read correction was re-calibrated from whatever requests that
+  window happened to hold. At ~96% prefix-cache hits a nearly-fresh request
+  (the only thing that calibrates the fresh rate) is rare; when the last one
+  aged out of the window the correction silently switched OFF and the number
+  dropped to ~800 (cache-READ time divided into fresh tokens), and a new
+  fresh request popped it back to ~1800. Both estimators (vLLM /metrics and
+  strata monitor) now keep persistent calibration deques (median-filters
+  mixed samples), solve the cache-read rate from cache-heavy requests, and
+  report the cache-corrected rate over the CUMULATIVE counter mass since
+  engine start (re-based if the engine restarts; strata also re-bases when
+  the model reloads). The mass only grows, so the average converges; idle
+  traffic holds the last value instead of decaying it.
+  Verified against the engine's own lifetime totals: 745K fresh tokens /
+  580s prompt time with ~100K tok/s conversation-cache reads -> ~1907
+  tok/s true prefill; card reports ~1770-1900 and holds steady. Live/Min/
+  Max rows are untouched per-request samples, so they still spread wide by
+  design (a 450-token queued request really is 100 tok/s).
+
+# [0.5.461] - 2026-12-11
+
+- **Changed: Cloud Comparison prices a RATE, not the raw period totals.** A
+  Day/Week/Month segmented toggle (persisted, default Month) sits between the
+  row label and the provider dropdown. The quote is now the selected window's
+  token rate — the card's own Since-Date averages — at list prices, with flat
+  plan fees prorated by window/30 and the plan cap + local energy cost scaled
+  to the same window. Previously a $20/mo flat plan was billed in full against
+  a 7.7-day period (cap % and $/h were off by that ratio); now ChatGPT Plus
+  reads $20.00/mo vs $7.6/mo local energy (2.6× local) and GPT-5 Mini scales
+  cleanly $5.65 → $39.58 → $169.64. API-tier ratios are window-invariant by
+  construction (both sides scale together) — the toggle changes the absolute
+  figure to a directly comparable one.
+
+# [0.5.460] - 2026-12-11
+
+- **Fixed: Total card averages divided by generation time, not the Since Date span.** The card showed the `avg_*_per_active_*` figures — totals divided by time-in-use (the work-gated timer). With only ~26 h of generation across a 7.6-day period, "Avg per day" printed essentially the whole total (8.09M of 8.72M output), and week/month averaged the same way. The card now shows the backend's calendar-span averages (`avg_*_per_day/week/month`, computed since install/last reset, same basis as the "· N days" readout): same 8.72M output → 1.14M/day, 7.98M/week, 34.2M/month, which multiply together consistently. "Generation time" stays in the header as a reference readout, and the labels dropped the word "active" in all 10 languages ("Avg per day" etc.). Backend `/api/totals` untouched — the correct fields were already there.
+
+# [0.5.459] - 2026-12-11
+
+- **Changed: "Remove Service" moved off the cards into the header.** The per-card Remove button sat in the action row right beside Start/Stop — one stray click from deleting a card. It is now a single button next to "Add Service": it opens a dialog listing every installed card (name · port · running marker); pick one, and Remove asks the same window.confirm the old button used before calling `POST /api/service/<key>/remove`. Labels translated in all 10 languages (new `page.removeService` + `rs.*` keys; the confirm/success/failure strings were already translated). Verified end-to-end on a scratch build: header button present, no per-card Remove left, picker lists the four cards, Remove is disabled until a card is selected, and the confirm guard fires (nothing was actually removed).
+
+# [0.5.458] - 2026-12-11
+
+- **Added: Strata card flag "Experts from file (no RAM arena)"** — a Flags/Options arm that puts `--set mmap-experts=1` into `STRATA_SET` (verified through `strata launch --plan`: it lands in the run config's `extra` and becomes engine `--mmap-experts`). Chosen as the deliberate fallback after today's 0.1.73-HIP debugging: when the 46.8 GiB RAM expert arena FITS, the serve path stalls at slot-lending and the watchdog restarts forever; the only run that ever loaded was the accidental one where RAM was 1 GiB short and the engine fell back to the file tier (19 GiB page-locked complement, 91–95 % expert-cache hits, 0 decode file reads). The flag makes that fallback a per-card choice instead of luck. Enabled on the Qwen3.8-Flash-Next IQ3_S card; takes effect on its next Start (the live container was left alone).
+
 # [0.5.457] - 2026-12-10
 
 - **Unload all now force-purges stragglers (no reboot needed)** — graceful stop scripts don't reclaim everything: llama.cpp/vLLM children can outlive their wrapper, and engine containers keep tens of GB of shared-memory weight caches until the container itself stops. After the normal stop, `/api/stop_all` sweeps strictly per service card — each service's own `process_pattern` (same regex the status card uses) and its own `container_name`, same-UID kills only, never our own process tree or Hermes. Untracked containers (searxng) and unrelated processes are never touched. The toast reports processes/containers killed and GB of RAM freed; hovering the button explains that some backends cache weights until force-unloaded (first reload is slower after).
@@ -959,39 +1166,6 @@ and one latent XSS sink, all confirmed by live probes before fixing:
   interfaces and are proven on this host. Localized in all nine languages
   (`cu.experimentalBadge` / `cu.experimentalNote`).
 
-### Added — Benchmark & Auto-Tuning Center
-- **Benchmark Center button in the header.** It opens a ten-tab centre: Overview,
-  Performance, Long Context, Multi-Agent, Coding & Quality, Memory & Stability,
-  Auto-Tuning, Recommendations, Comparison and History. The new `benchcenter/` package
-  and the blueprint at `/api/benchcenter/*` implement it. Details are in
-  `docs/benchmark-center.md`.
-- **Presets.** Quick, Standard, Deep and Custom, with a test count and time estimate
-  shown before the run.
-- **What is measured.** Prefill and decode are measured separately, from llama.cpp
-  engine timings when available and otherwise estimated by the client, with the source
-  recorded. Long-context tests use real populated prompts with needles and a final
-  instruction. The suite also covers prefix-cache gain, concurrent agents with
-  fairness, and versioned coding/tool/structured-output quality tests. Generated code
-  runs only in a sandbox (AST whitelist, isolated subprocess, timeout).
-- **Safety limits.** Tests stop on low free RAM or VRAM, swap growth, GPU temperature,
-  or a time cap. Every failure gets one of twelve failure classes.
-- **Auto-tuning.** A staged search (baseline → one parameter at a time → pairwise
-  combinations → finalists → confirmation) that runs only after you allow controlled
-  restarts. Only flags confirmed by the installed engine's `--help` are tuned. The
-  original settings are restored at the end or when you cancel.
-- **Recommendations.** Nine workload profiles with hard constraints, normalized scores,
-  a Pareto front, confidence, trade-offs and a list of what was not measured.
-- **Apply.** Preview, then *settings only*, *apply & restart* or *apply & validate*
-  (with automatic rollback when validation fails). Every apply is recorded in an apply
-  history, and any entry can be restored from it.
-- **History and export.** History with search, favourites, tags, compare and JSON
-  export with secrets removed. Earlier GuideLLM and basalt-bench results are listed
-  read-only.
-- **Reconnect and cancel.** Runs survive a closed browser, and the UI reattaches to
-  live progress.
-- **Tests.** `tests/test_benchcenter_core.py` and
-  `tests/test_benchcenter_integration.py` run against a mock engine
-  (`tests/bench_mock.py`). They start no real engine and download nothing.
 
 ## [2026-12-06]
 
